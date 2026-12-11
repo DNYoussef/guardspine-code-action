@@ -207,18 +207,40 @@ class DecisionEngine:
 # Renderer
 # ---------------------------------------------------------------------------
 
-_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>#|~!@])")
-
-
-def _md_text(text: Any) -> str:
-    """Untrusted text (model concerns, finding messages) as one line of
-    literal markdown: no headings, links, HTML, mentions or line breaks."""
-    return _MD_SPECIAL.sub(r"\\\1", " ".join(str(text).split()))
+_MD_PUNCT = re.compile(r"([!-/:-@\[-`{-~])")  # all ASCII punctuation
+_LINE_BREAK = re.compile(r"\r\n|[\r\n]")
 
 
 def _md_code(text: Any) -> str:
-    """Untrusted text for a code span: no backticks, no line breaks."""
-    return " ".join(str(text).replace("`", "'").split())
+    """Untrusted text as one code span, every character kept.
+
+    The fence is one backtick longer than the longest run inside, and a
+    space pads content the renderer would otherwise trim. Line breaks
+    become spaces, which is what a renderer makes of them in a span."""
+    body = _LINE_BREAK.sub(" ", str(text))
+    fence = "`" * (max(map(len, re.findall(r"`+", body)), default=0) + 1)
+    if body[:1] == "`" or body[-1:] == "`" or (body[:1] == body[-1:] == " " and body.strip()):
+        body = f" {body} "
+    return f"{fence}{body}{fence}"
+
+
+def _md_text(text: Any) -> str:
+    """Untrusted text (model concerns, finding messages) as literal markdown
+    on one line: no headings, links, HTML, mentions or line breaks, and no
+    character lost.
+
+    A backslash before ASCII punctuation is CommonMark's lossless escape.
+    GitHub links bare URLs and @mentions after rendering, everywhere except
+    code, so a word holding "://", "@" or starting "www." becomes a span."""
+    out = []
+    for token in re.split(r"(\s+)", _LINE_BREAK.sub(" ", str(text))):
+        if not token or token.isspace():
+            out.append(token)
+        elif "://" in token or "@" in token or token.lower().startswith("www."):
+            out.append(_md_code(token))
+        else:
+            out.append(_MD_PUNCT.sub(r"\\\1", token))
+    return "".join(out)
 
 
 def render_decision_card(packet: DecisionPacket) -> str:
@@ -263,7 +285,7 @@ def render_decision_card(packet: DecisionPacket) -> str:
         lines.append("### Hard Blocks (provable failures)")
         lines.append("")
         for f in packet.hard_blocks:
-            loc = f" (`{_md_code(f.location)}`)" if f.location else ""
+            loc = f" ({_md_code(f.location)})" if f.location else ""
             lines.append(f"- **{f.severity.upper()}** [{f.category}]{loc}: {_md_text(f.description)}")
         lines.append("")
 
@@ -271,7 +293,7 @@ def render_decision_card(packet: DecisionPacket) -> str:
         lines.append("### Reviewer Action Required (max 2)")
         lines.append("")
         for i, f in enumerate(render_conditions, 1):
-            loc = f" (`{_md_code(f.location)}`)" if f.location else ""
+            loc = f" ({_md_code(f.location)})" if f.location else ""
             lines.append(f"{i}. **{f.severity.upper()}** [{f.category}]{loc}: {_md_text(f.description)}")
             lines.append(f"   > {f.recommendation}")
         lines.append("")

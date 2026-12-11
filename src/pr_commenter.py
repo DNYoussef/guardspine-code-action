@@ -6,6 +6,7 @@
 PR Commenter - Posts risk summaries as PR comments.
 """
 
+import functools
 from typing import Any
 from github import Github
 from github.Repository import Repository
@@ -70,27 +71,61 @@ class PRCommenter:
 
         self._upsert_comment(comment_body)
 
-    def _find_existing_comment(self):
-        """Find this Action's own GuardSpine comment, if any.
+    # Who comments when the token cannot say: the default workflow token is
+    # an installation token of the GitHub Actions app.
+    INSTALLATION_LOGIN = "github-actions[bot]"
 
-        Only a bot-authored comment counts. Anyone can type the marker, and a
-        PR author's comment must not become the slot the real card goes into.
+    @functools.cached_property
+    def _poster_login(self) -> str:
+        """The account this run's comments are authored by, asked once.
+
+        In order, first answer wins: GraphQL viewer (any token; for an App
+        installation token it is expected to name the app's bot -- UNVERIFIED
+        against a live App token), GET /user (a personal access token), then
+        github-actions[bot] (the default GITHUB_TOKEN). A wrong answer costs
+        an extra card, never an edit of another account's comment.
         """
-        for comment in self.pr.get_issue_comments():
-            author_type = getattr(getattr(comment, "user", None), "type", None)
-            if self.COMMENT_MARKER in comment.body and author_type == "Bot":
-                return comment
-        return None
+        lookups = (
+            lambda: self.gh.requester.graphql_query(
+                "query { viewer { login } }", {})[1]["data"]["viewer"]["login"],
+            lambda: self.gh.get_user().login,
+        )
+        for lookup in lookups:
+            try:
+                login = lookup()
+            except Exception:
+                continue
+            if isinstance(login, str) and login:
+                return login
+        return self.INSTALLATION_LOGIN
+
+    def _find_existing_comments(self) -> list:
+        """This Action's own GuardSpine comments, newest first.
+
+        Identity, not account type: anyone can type the marker, and another
+        app is a Bot too. Only a marked comment written by the account this
+        run posts as is the card.
+        """
+        login = self._poster_login
+        ours = [
+            comment for comment in self.pr.get_issue_comments()
+            if self.COMMENT_MARKER in (comment.body or "")
+            and getattr(getattr(comment, "user", None), "login", None) == login
+        ]
+        return ours[::-1]  # the API lists oldest first
 
     def _upsert_comment(self, body: str) -> None:
-        """Update the Action's comment; if that fails, post a new one."""
-        existing = self._find_existing_comment()
-        if existing:
+        """Update the newest card this run can edit; post one only if none.
+
+        Newest first, so a run that had to post a new card is the card the
+        next run updates, and successive runs converge on one card.
+        """
+        for existing in self._find_existing_comments():
             try:
                 existing.edit(body)
                 return
             except Exception as exc:
-                print(f"::warning::Could not update the existing GuardSpine comment ({exc}); posting a new one")
+                print(f"::warning::Could not update a GuardSpine comment ({exc}); trying the next")
         self.pr.create_issue_comment(body)
 
     # Governance language rewrites: static-analysis -> governance framing
