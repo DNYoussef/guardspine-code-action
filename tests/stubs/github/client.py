@@ -3,11 +3,10 @@ from .Repository import Repository
 
 class _Requester:
     """GraphQL `viewer`, answered as the stub's comments are authored: by the
-    Actions bot. GraphQL may give a bot login without "[bot]"; the stub does,
-    so the suffix match is exercised offline (unverified against GitHub)."""
+    Actions bot, with the login those comments carry."""
 
     def graphql_query(self, query, variables):
-        return {}, {"data": {"viewer": {"login": "github-actions"}}}
+        return {}, {"data": {"viewer": {"login": "github-actions[bot]"}}}
 
 
 class Github:

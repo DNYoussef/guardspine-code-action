@@ -209,12 +209,11 @@ class DecisionEngine:
 
 _MD_PUNCT = re.compile(r"([!-/:-@\[-`{-~])")  # all ASCII punctuation
 _LINE_BREAK = re.compile(r"\r\n|[\r\n]")
-# A word that stays text: letters and digits, joined by ' or -, with plain
-# sentence punctuation at its edges. Group 1 is the word itself.
-_PLAIN_WORD = re.compile(r"[(\"']*([^\W_]+(?:['-][^\W_]+)*)[)\"'.,;:!?]*")
-# Words GitHub may still turn into links: custom references (GH-12) and
-# commit-like hex.
-_REFERENCE_LIKE = re.compile(r"[A-Za-z]+-[0-9]+|[0-9A-Fa-f]{7,}")
+# A word that stays text: runs of letters joined by ' or -, with plain
+# sentence punctuation at its edges. No digits. Group 1 is the word itself.
+_PLAIN_WORD = re.compile(r"[(\"']*([^\W\d_]+(?:['-][^\W\d_]+)*)[)\"'.,;:!?]*")
+# A run of 7 or more letters a-f could be a commit SHA.
+_HEX_RUN = re.compile(r"(?:^|['-])[a-f]{7,}(?:$|['-])", re.IGNORECASE)
 
 
 def _md_code(text: Any) -> str:
@@ -235,19 +234,24 @@ def _md_text(text: Any) -> str:
     on one line: no headings, links, HTML, mentions or line breaks, and no
     character lost.
 
-    An allow-list: a plain word (_PLAIN_WORD) stays text, with a backslash
-    before ASCII punctuation, CommonMark's lossless escape. Every other word
-    is a code span, because GitHub links URLs, www., @mentions, #123,
-    owner/repo#9, custom references and SHAs after rendering, everywhere
-    except code. A plain word shaped like a reference or a SHA is a span too.
-    Trailing sentence punctuation stays outside the span."""
+    One rule: a word of letters only (_PLAIN_WORD) with no SHA-like run
+    stays text, with a backslash before ASCII punctuation, CommonMark's
+    lossless escape; so does a token with no letter or digit at all, which
+    can form no link. Every other word is a code span, because GitHub links
+    URLs, www., @mentions, issue numbers, owner/repo#9, custom references
+    and SHAs after rendering, everywhere except code. No word holding a
+    digit stays text. Trailing sentence punctuation stays outside the span.
+
+    Residual: a repository's own custom autolink whose identifier is letters
+    only cannot be ruled out without that repository's autolink list; it can
+    only point at the URL template the repository's admin configured."""
     out = []
     for token in re.split(r"(\s+)", _LINE_BREAK.sub(" ", str(text))):
         plain = _PLAIN_WORD.fullmatch(token)
         word = token.rstrip(".,;:!?")
         if not token or token.isspace():
             out.append(token)
-        elif (plain and not _REFERENCE_LIKE.fullmatch(plain.group(1))) or not word:
+        elif (plain and not _HEX_RUN.search(plain.group(1))) or not any(c.isalnum() for c in token):
             out.append(_MD_PUNCT.sub(r"\\\1", token))
         else:
             out.append(_md_code(word) + _MD_PUNCT.sub(r"\\\1", token[len(word):]))

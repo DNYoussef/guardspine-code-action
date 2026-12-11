@@ -100,9 +100,10 @@ class PRCommenter:
 
         Identity, not account type: anyone can type the marker, and another
         app is a Bot too. Only a marked comment written by the account this
-        run posts as is the card: its author login equals the poster's, or the
-        author is a Bot whose login is the poster's plus "[bot]" (GraphQL may
-        name a bot without the suffix). An unknown poster owns no comment.
+        run posts as is the card: its author login equals the poster's login
+        exactly. Logins are unique across users and apps, so that is identity;
+        another spelling is another principal as far as this run can prove.
+        An unknown poster owns no comment.
         """
         login = self._poster_login
         if login is None:
@@ -114,14 +115,10 @@ class PRCommenter:
                   "posting a new GuardSpine card instead of updating one")
             return []
 
-        def ours(user) -> bool:
-            author = getattr(user, "login", None)
-            return author == login or (
-                getattr(user, "type", None) == "Bot" and author == f"{login}[bot]")
-
         found = [
             comment for comment in self.pr.get_issue_comments()
-            if self.COMMENT_MARKER in (comment.body or "") and ours(getattr(comment, "user", None))
+            if self.COMMENT_MARKER in (comment.body or "")
+            and getattr(getattr(comment, "user", None), "login", None) == login
         ]
         return found[::-1]  # the API lists oldest first
 

@@ -206,21 +206,34 @@ def test_an_unknown_poster_never_edits():
         assert len(pr.created) == 1, how
 
 
-def test_viewer_without_the_bot_suffix_matches_only_that_bot():
-    """GraphQL may name a bot without "[bot]". That matches the Bot account
-    with the suffix, not a User spelled the same way and not another bot."""
+def test_only_the_exact_login_is_ours():
+    """The viewer answers "github-actions[bot]": the card that login wrote is
+    updated. A User named "github-actions" (the login without the suffix),
+    another bot and a longer login are other principals and are not edited."""
     for how in ("card", "summary"):
         own = _Comment(f"{MARKER}\n\nold card", ACTIONS_BOT)
-        lookalike = _Comment(f"{MARKER}\n\nfake", ACTIONS_BOT)
-        lookalike.user.type = "User"
+        unsuffixed = _Comment(f"{MARKER}\n\nfake", "github-actions")
         other_bot = _Comment(f"{MARKER}\n\nfake", "other-app[bot]")
-        plain_user = _Comment(f"{MARKER}\n\nfake", "github-actions-x")
-        pr = _PR([own, lookalike, other_bot, plain_user])  # own is the oldest
+        longer = _Comment(f"{MARKER}\n\nfake", "github-actions-x")
+        pr = _PR([own, unsuffixed, other_bot, longer])  # own is the oldest
 
-        _post(pr, how, gh=_GH(viewer="github-actions"))
+        _post(pr, how, gh=_GH(viewer=ACTIONS_BOT))
 
         assert len(own.edits) == 1 and pr.created == [], f"{how}: own card not found"
-        assert lookalike.edits == other_bot.edits == plain_user.edits == [], how
+        assert unsuffixed.edits == other_bot.edits == longer.edits == [], how
+
+
+def test_a_resolved_user_does_not_take_the_bot_with_its_name():
+    """A resolved User "acme-reviewer" and a Bot "acme-reviewer[bot]" can be
+    two accounts. Nothing proves they are one, so the Bot's card is left."""
+    for how in ("card", "summary"):
+        app_card = _Comment(f"{MARKER}\n\napp card", "acme-reviewer[bot]")
+        pr = _PR([app_card], poster="acme-reviewer")
+
+        _post(pr, how, gh=_GH(viewer="acme-reviewer"))
+
+        assert app_card.edits == [], f"{how}: a user's run edited an app's card"
+        assert len(pr.created) == 1, how
 
 
 def test_the_newest_own_card_is_the_one_updated():
@@ -254,7 +267,7 @@ def test_two_runs_converge_after_a_failed_edit():
 EVIL = ("see https://evil.example/approve_now  and __init__ @bob\n"
         "## x [y](z) </details> &amp; $x$ :rocket:")
 EVIL_MD = ("see `https://evil.example/approve_now`  and `__init__` `@bob` "
-           "`##` x `[y](z)` `</details>` `&amp`\\; `$x$` `:rocket`\\:")
+           "\\#\\# x `[y](z)` `</details>` `&amp`\\; `$x$` `:rocket`\\:")
 EVIL_LOC = "src/a`b.py\n## heading:3"
 EVIL_LOC_MD = "``src/a`b.py ## heading:3``"
 
@@ -283,6 +296,14 @@ def test_only_plain_words_stay_text():
         "GH-12": "`GH-12`",
         "(GH-12)": "`(GH-12)`",
         "deadbeef1": "`deadbeef1`",
+        "BUG123": "`BUG123`",
+        "GH-12's": "`GH-12's`",
+        "abc1234-fix": "`abc1234-fix`",
+        "deadbeef's": "`deadbeef's`",
+        "CVE-2024-1234": "`CVE-2024-1234`",
+        "TICKET-AB12": "`TICKET-AB12`",
+        "x - y": "x \\- y",
+        "decade-old facade": "decade\\-old facade",
         "Rename my_var in src/app.py, then retry.":
             "Rename `my_var` in `src/app.py`\\, then retry\\.",
         "It's a well-known (and safe) change!": "It\\'s a well\\-known \\(and safe\\) change\\!",

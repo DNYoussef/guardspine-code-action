@@ -358,8 +358,9 @@ class TestPRCommentRendering(unittest.TestCase):
         )
 
         body = render_decision_card(packet)
-        # Finding text is backslash-escaped markdown; this is what renders.
-        rendered = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", body)
+        # Finding text is backslash-escaped markdown, and words holding a
+        # digit are code spans; this is the text that renders.
+        rendered = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", body).replace("`", "")
 
         self.assertIn("CONDITIONAL - Reviewer action needed", body)
         self.assertIn("Risk tier L3 exceeds threshold L3. Human review required.", rendered)
