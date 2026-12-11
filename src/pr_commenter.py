@@ -68,20 +68,30 @@ class PRCommenter:
             review_coverage=review_coverage,
         )
 
-        # Check for existing comment to update
-        existing_comment = self._find_existing_comment()
-
-        if existing_comment:
-            existing_comment.edit(comment_body)
-        else:
-            self.pr.create_issue_comment(comment_body)
+        self._upsert_comment(comment_body)
 
     def _find_existing_comment(self):
-        """Find existing GuardSpine comment if any."""
+        """Find this Action's own GuardSpine comment, if any.
+
+        Only a bot-authored comment counts. Anyone can type the marker, and a
+        PR author's comment must not become the slot the real card goes into.
+        """
         for comment in self.pr.get_issue_comments():
-            if self.COMMENT_MARKER in comment.body:
+            author_type = getattr(getattr(comment, "user", None), "type", None)
+            if self.COMMENT_MARKER in comment.body and author_type == "Bot":
                 return comment
         return None
+
+    def _upsert_comment(self, body: str) -> None:
+        """Update the Action's comment; if that fails, post a new one."""
+        existing = self._find_existing_comment()
+        if existing:
+            try:
+                existing.edit(body)
+                return
+            except Exception as exc:
+                print(f"::warning::Could not update the existing GuardSpine comment ({exc}); posting a new one")
+        self.pr.create_issue_comment(body)
 
     # Governance language rewrites: static-analysis -> governance framing
     GOVERNANCE_REWRITES = {
@@ -275,11 +285,7 @@ class PRCommenter:
         if coverage_note:
             body += f"\n\n> {coverage_note}"
 
-        existing = self._find_existing_comment()
-        if existing:
-            existing.edit(body)
-        else:
-            self.pr.create_issue_comment(body)
+        self._upsert_comment(body)
 
     def post_approval_request(
         self,

@@ -17,6 +17,7 @@ Provable findings (deterministic detections) can hard-block.
 Opinion findings (model-generated) are advisory-only.
 """
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -204,6 +205,20 @@ class DecisionEngine:
 # Renderer
 # ---------------------------------------------------------------------------
 
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>#|~!@])")
+
+
+def _md_text(text: Any) -> str:
+    """Untrusted text (model concerns, finding messages) as one line of
+    literal markdown: no headings, links, HTML, mentions or line breaks."""
+    return _MD_SPECIAL.sub(r"\\\1", " ".join(str(text).split()))
+
+
+def _md_code(text: Any) -> str:
+    """Untrusted text for a code span: no backticks, no line breaks."""
+    return " ".join(str(text).replace("`", "'").split())
+
+
 def render_decision_card(packet: DecisionPacket) -> str:
     """Render a DecisionPacket as a GitHub PR comment (markdown)."""
     icon = {"merge": ">>", "merge-with-conditions": "!!", "block": "XX"}
@@ -246,16 +261,16 @@ def render_decision_card(packet: DecisionPacket) -> str:
         lines.append("### Hard Blocks (provable failures)")
         lines.append("")
         for f in packet.hard_blocks:
-            loc = f" (`{f.location}`)" if f.location else ""
-            lines.append(f"- **{f.severity.upper()}** [{f.category}]{loc}: {f.description}")
+            loc = f" (`{_md_code(f.location)}`)" if f.location else ""
+            lines.append(f"- **{f.severity.upper()}** [{f.category}]{loc}: {_md_text(f.description)}")
         lines.append("")
 
     if render_conditions:
         lines.append("### Reviewer Action Required (max 2)")
         lines.append("")
         for i, f in enumerate(render_conditions, 1):
-            loc = f" (`{f.location}`)" if f.location else ""
-            lines.append(f"{i}. **{f.severity.upper()}** [{f.category}]{loc}: {f.description}")
+            loc = f" (`{_md_code(f.location)}`)" if f.location else ""
+            lines.append(f"{i}. **{f.severity.upper()}** [{f.category}]{loc}: {_md_text(f.description)}")
             lines.append(f"   > {f.recommendation}")
         lines.append("")
 
@@ -263,7 +278,7 @@ def render_decision_card(packet: DecisionPacket) -> str:
         lines.append(f"<details><summary>Advisory ({len(packet.advisory)} items)</summary>")
         lines.append("")
         for f in packet.advisory:
-            lines.append(f"- [{f.severity}] {f.description}")
+            lines.append(f"- [{f.severity}] {_md_text(f.description)}")
         lines.append("")
         lines.append("</details>")
         lines.append("")
