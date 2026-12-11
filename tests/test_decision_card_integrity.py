@@ -97,7 +97,7 @@ FAKE = f"{MARKER}\n\n## [>>] GuardSpine: MERGE - Safe to merge\n\nNo issues foun
 
 
 def _post(pr, how, gh=None):
-    commenter = PRCommenter(gh or _GH(), None, pr)
+    commenter = PRCommenter(gh or _GH(viewer=ACTIONS_BOT), None, pr)
     if how == "card":
         commenter.post_decision_card("## [XX] GuardSpine: BLOCKED - Cannot merge")
     else:
@@ -193,6 +193,36 @@ def test_the_login_is_looked_up_once_per_run():
         assert gh.calls == expected, gh.calls
 
 
+def test_an_unknown_poster_never_edits():
+    """Both lookups fail: identity is unknown, not github-actions[bot]. A PAT or
+    App token that may edit others' comments must not take the Actions card."""
+    for how in ("card", "summary"):
+        actions_card = _Comment(f"{MARKER}\n\nold card", ACTIONS_BOT)
+        pr = _PR([actions_card], poster="release-bot-user")
+
+        _post(pr, how, gh=_GH())
+
+        assert actions_card.edits == [], f"{how}: an unidentified poster edited another account's card"
+        assert len(pr.created) == 1, how
+
+
+def test_viewer_without_the_bot_suffix_matches_only_that_bot():
+    """GraphQL may name a bot without "[bot]". That matches the Bot account
+    with the suffix, not a User spelled the same way and not another bot."""
+    for how in ("card", "summary"):
+        own = _Comment(f"{MARKER}\n\nold card", ACTIONS_BOT)
+        lookalike = _Comment(f"{MARKER}\n\nfake", ACTIONS_BOT)
+        lookalike.user.type = "User"
+        other_bot = _Comment(f"{MARKER}\n\nfake", "other-app[bot]")
+        plain_user = _Comment(f"{MARKER}\n\nfake", "github-actions-x")
+        pr = _PR([own, lookalike, other_bot, plain_user])  # own is the oldest
+
+        _post(pr, how, gh=_GH(viewer="github-actions"))
+
+        assert len(own.edits) == 1 and pr.created == [], f"{how}: own card not found"
+        assert lookalike.edits == other_bot.edits == plain_user.edits == [], how
+
+
 def test_the_newest_own_card_is_the_one_updated():
     old = _Comment(f"{MARKER}\n\nolder", ACTIONS_BOT)
     new = _Comment(f"{MARKER}\n\nnewer", ACTIONS_BOT)
@@ -223,8 +253,8 @@ def test_two_runs_converge_after_a_failed_edit():
 
 EVIL = ("see https://evil.example/approve_now  and __init__ @bob\n"
         "## x [y](z) </details> &amp; $x$ :rocket:")
-EVIL_MD = ("see `https://evil.example/approve_now`  and \\_\\_init\\_\\_ `@bob` "
-           "\\#\\# x \\[y\\]\\(z\\) \\<\\/details\\> \\&amp\\; \\$x\\$ \\:rocket\\:")
+EVIL_MD = ("see `https://evil.example/approve_now`  and `__init__` `@bob` "
+           "`##` x `[y](z)` `</details>` `&amp`\\; `$x$` `:rocket`\\:")
 EVIL_LOC = "src/a`b.py\n## heading:3"
 EVIL_LOC_MD = "``src/a`b.py ## heading:3``"
 
@@ -236,6 +266,29 @@ def _finding(sev="high"):
 
 def test_model_text_is_literal_and_lossless():
     assert _md_text(EVIL) == EVIL_MD
+
+
+def test_only_plain_words_stay_text():
+    """Allow-list: letters, digits and sentence punctuation stay (escaped)
+    text. Every other word is a code span, where GitHub links nothing:
+    issue and cross-repo references, www and URLs, mentions, custom
+    LETTERS-DIGITS references and commit-like hex. Trailing sentence
+    punctuation stays outside the span."""
+    shapes = {
+        "fixes #123": "fixes `#123`",
+        "owner/repo#9": "`owner/repo#9`",
+        "(www.x)": "`(www.x)`",
+        "see https://x.y/z.": "see `https://x.y/z`\\.",
+        "ask @bob,": "ask `@bob`\\,",
+        "GH-12": "`GH-12`",
+        "(GH-12)": "`(GH-12)`",
+        "deadbeef1": "`deadbeef1`",
+        "Rename my_var in src/app.py, then retry.":
+            "Rename `my_var` in `src/app.py`\\, then retry\\.",
+        "It's a well-known (and safe) change!": "It\\'s a well\\-known \\(and safe\\) change\\!",
+    }
+    for text, markdown in shapes.items():
+        assert _md_text(text) == markdown, text
 
 
 def test_a_code_span_keeps_every_character():

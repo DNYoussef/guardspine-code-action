@@ -71,19 +71,15 @@ class PRCommenter:
 
         self._upsert_comment(comment_body)
 
-    # Who comments when the token cannot say: the default workflow token is
-    # an installation token of the GitHub Actions app.
-    INSTALLATION_LOGIN = "github-actions[bot]"
-
     @functools.cached_property
-    def _poster_login(self) -> str:
-        """The account this run's comments are authored by, asked once.
+    def _poster_login(self) -> str | None:
+        """The account this run's comments are authored by, asked once; None
+        when it cannot be learned.
 
         In order, first answer wins: GraphQL viewer (any token; for an App
         installation token it is expected to name the app's bot -- UNVERIFIED
-        against a live App token), GET /user (a personal access token), then
-        github-actions[bot] (the default GITHUB_TOKEN). A wrong answer costs
-        an extra card, never an edit of another account's comment.
+        against a live App token), then GET /user (a personal access token).
+        Nothing is guessed: an unknown poster edits no comment.
         """
         lookups = (
             lambda: self.gh.requester.graphql_query(
@@ -97,22 +93,37 @@ class PRCommenter:
                 continue
             if isinstance(login, str) and login:
                 return login
-        return self.INSTALLATION_LOGIN
+        return None
 
     def _find_existing_comments(self) -> list:
         """This Action's own GuardSpine comments, newest first.
 
         Identity, not account type: anyone can type the marker, and another
         app is a Bot too. Only a marked comment written by the account this
-        run posts as is the card.
+        run posts as is the card: its author login equals the poster's, or the
+        author is a Bot whose login is the poster's plus "[bot]" (GraphQL may
+        name a bot without the suffix). An unknown poster owns no comment.
         """
         login = self._poster_login
-        ours = [
+        if login is None:
+            # ponytail: both lookups failed, so every run posts one new card
+            # (the ceiling: one extra card per run). Upgrade path: learn the
+            # login from the comment this run creates, then prune our older
+            # cards by that login.
+            print("::warning::Could not learn which account posts this run's comments; "
+                  "posting a new GuardSpine card instead of updating one")
+            return []
+
+        def ours(user) -> bool:
+            author = getattr(user, "login", None)
+            return author == login or (
+                getattr(user, "type", None) == "Bot" and author == f"{login}[bot]")
+
+        found = [
             comment for comment in self.pr.get_issue_comments()
-            if self.COMMENT_MARKER in (comment.body or "")
-            and getattr(getattr(comment, "user", None), "login", None) == login
+            if self.COMMENT_MARKER in (comment.body or "") and ours(getattr(comment, "user", None))
         ]
-        return ours[::-1]  # the API lists oldest first
+        return found[::-1]  # the API lists oldest first
 
     def _upsert_comment(self, body: str) -> None:
         """Update the newest card this run can edit; post one only if none.

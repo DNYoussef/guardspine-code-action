@@ -209,6 +209,12 @@ class DecisionEngine:
 
 _MD_PUNCT = re.compile(r"([!-/:-@\[-`{-~])")  # all ASCII punctuation
 _LINE_BREAK = re.compile(r"\r\n|[\r\n]")
+# A word that stays text: letters and digits, joined by ' or -, with plain
+# sentence punctuation at its edges. Group 1 is the word itself.
+_PLAIN_WORD = re.compile(r"[(\"']*([^\W_]+(?:['-][^\W_]+)*)[)\"'.,;:!?]*")
+# Words GitHub may still turn into links: custom references (GH-12) and
+# commit-like hex.
+_REFERENCE_LIKE = re.compile(r"[A-Za-z]+-[0-9]+|[0-9A-Fa-f]{7,}")
 
 
 def _md_code(text: Any) -> str:
@@ -229,17 +235,22 @@ def _md_text(text: Any) -> str:
     on one line: no headings, links, HTML, mentions or line breaks, and no
     character lost.
 
-    A backslash before ASCII punctuation is CommonMark's lossless escape.
-    GitHub links bare URLs and @mentions after rendering, everywhere except
-    code, so a word holding "://", "@" or starting "www." becomes a span."""
+    An allow-list: a plain word (_PLAIN_WORD) stays text, with a backslash
+    before ASCII punctuation, CommonMark's lossless escape. Every other word
+    is a code span, because GitHub links URLs, www., @mentions, #123,
+    owner/repo#9, custom references and SHAs after rendering, everywhere
+    except code. A plain word shaped like a reference or a SHA is a span too.
+    Trailing sentence punctuation stays outside the span."""
     out = []
     for token in re.split(r"(\s+)", _LINE_BREAK.sub(" ", str(text))):
+        plain = _PLAIN_WORD.fullmatch(token)
+        word = token.rstrip(".,;:!?")
         if not token or token.isspace():
             out.append(token)
-        elif "://" in token or "@" in token or token.lower().startswith("www."):
-            out.append(_md_code(token))
-        else:
+        elif (plain and not _REFERENCE_LIKE.fullmatch(plain.group(1))) or not word:
             out.append(_MD_PUNCT.sub(r"\\\1", token))
+        else:
+            out.append(_md_code(word) + _MD_PUNCT.sub(r"\\\1", token[len(word):]))
     return "".join(out)
 
 
