@@ -175,8 +175,11 @@ class BundleGenerator:
                 "provider": r.get("provider", ""),
                 "model_id": r.get("model_id", r.get("model_name", "")),
                 "prompt_hash": r.get("prompt_hash", ""),
-                # The random delimiter inside the prompt, so prompt_hash can be
-                # recomputed from the diff and the prompt template.
+                # The random delimiter inside the prompt. prompt_hash binds the
+                # record to the exact prompt bytes sent; it is NOT recomputable
+                # from this bundle alone: a verifier also needs the diff, the
+                # prompt template and the governance context (rubric text,
+                # packs), and for deliberation rounds the earlier reviews.
                 "diff_marker": r.get("diff_marker", ""),
                 "response_hash": r.get("response_hash", ""),
                 # Every sealed entry says whether the attempt failed, by the one

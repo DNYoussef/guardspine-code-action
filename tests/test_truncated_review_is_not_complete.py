@@ -126,9 +126,13 @@ def test_a_truncated_review_does_not_soften_findings_it_never_saw():
         assert severity(consensus, True) == untouched, f"a partial {consensus} softened a finding"
 
 
-def test_the_prompt_hash_can_be_recomputed_from_the_bundle(monkeypatch):
-    """prompt_hash is sealed into the evidence bundle. With a random marker in
-    every prompt, a verifier needs the marker to recompute it."""
+def test_a_single_pass_prompt_hash_recomputes_from_diff_governance_and_marker(monkeypatch):
+    """prompt_hash binds the record to the exact prompt bytes sent. It is NOT
+    recomputable from the bundle alone: a verifier also needs the diff, the
+    prompt template and the governance context, and for deliberation rounds
+    the earlier reviews. This pins the narrow claim: for a single-pass review,
+    the diff, the governance inputs (here: rubric "default", no packs) and
+    the sealed diff_marker reproduce the sealed hash."""
     import hashlib
     from datetime import datetime, timezone
     from types import SimpleNamespace
