@@ -343,6 +343,8 @@ Requires `contents: write` permission on the workflow.
 | `guardspine_api_url` | GuardSpine backend URL for dashboard sync and Slack alerts | - |
 | `guardspine_api_key` | GuardSpine service API key for backend auth | - |
 
+On a pull request, repository files named by `rubric`, `risk_policy` and `decision_policy`, and `.guardspine/config.yml`, are read from the pull request's base commit (taken from the event), never from the PR's checkout, so a PR cannot rewrite the policy that reviews it. The PR author chooses the target branch, and with it which base commit governs: keep the same policy files on every branch a PR can target, or limit the workflow with `on: pull_request: branches: [main]`. A checkout is not required for this: the files are read with git when the workspace holds a checkout (the base commit is fetched by SHA if missing), and otherwise through the GitHub API with the `github_token` input, which then needs `contents: read` on the base repository (the default workflow token has it when the job grants `contents: read`). Only if both git and the API fail to read the base commit does the run stop with an error, rather than fall back to a built-in policy; a policy file that does not exist at the base commit falls back to `standard` with a warning.
+
 ### Outputs
 
 | Output | Description |

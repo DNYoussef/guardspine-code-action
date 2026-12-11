@@ -16,6 +16,29 @@ sys.path.insert(0, str(ROOT / "src"))
 from entrypoint import main
 from src.pii_shield import PIIShieldResult
 
+def _pr_event(workspace: Path, number: int) -> Path:
+    """A pull_request event as GitHub writes it, base commit included.
+
+    Governing files are read from the base commit, so the workspace is a
+    repository with one (empty) commit to be that base."""
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(["git", "-c", f"safe.directory={workspace}", *args],
+                              cwd=str(workspace), check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    git("init", "-q")
+    git("-c", "user.email=t@example.test", "-c", "user.name=t",
+        "commit", "-q", "--allow-empty", "-m", "base")
+    event = workspace / "event.json"
+    event.write_text(json.dumps({"pull_request": {
+        "number": number,
+        "base": {"sha": git("rev-parse", "HEAD"), "repo": {"full_name": "o/r"}},
+    }}), encoding="utf-8")
+    return event
+
+
 
 class TestEntrypointPIIShield(unittest.TestCase):
     def test_raw_diff_is_preserved_and_ai_diff_is_provider_sanitized(self):
@@ -29,8 +52,7 @@ class TestEntrypointPIIShield(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
-            event_path = workspace / "event.json"
-            event_path.write_text(json.dumps({"pull_request": {"number": 7}}), encoding="utf-8")
+            event_path = _pr_event(workspace, 7)
 
             pr = MagicMock()
             pr.number = 7
@@ -215,8 +237,7 @@ class TestFailOpenOnNonNetworkError(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
-            event_path = workspace / "event.json"
-            event_path.write_text(json.dumps({"pull_request": {"number": 9}}), encoding="utf-8")
+            event_path = _pr_event(workspace, 9)
 
             pr = MagicMock()
             pr.number = 9
@@ -452,8 +473,7 @@ class TestCommentSanitizationPath(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
-            event_path = workspace / "event.json"
-            event_path.write_text(json.dumps({"pull_request": {"number": 1}}), encoding="utf-8")
+            event_path = _pr_event(workspace, 1)
 
             gh = MagicMock()
             gh.get_repo.return_value.get_pull.return_value = MagicMock(
@@ -494,8 +514,7 @@ class TestBundleSanitizationPath(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
-            event_path = workspace / "event.json"
-            event_path.write_text(json.dumps({"pull_request": {"number": 2}}), encoding="utf-8")
+            event_path = _pr_event(workspace, 2)
 
             gh = MagicMock()
             gh.get_repo.return_value.get_pull.return_value = MagicMock(
@@ -574,8 +593,7 @@ class TestSARIFSanitizationPath(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
-            event_path = workspace / "event.json"
-            event_path.write_text(json.dumps({"pull_request": {"number": 3}}), encoding="utf-8")
+            event_path = _pr_event(workspace, 3)
 
             gh = MagicMock()
             gh.get_repo.return_value.get_pull.return_value = MagicMock(

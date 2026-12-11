@@ -9,8 +9,10 @@ GuardSpine CodeGuard GitHub Action Entrypoint
 Analyzes PR diffs, evaluates risk, and generates evidence bundles.
 """
 
+import functools
 import json
 import os
+import re
 import sys
 import hashlib
 import urllib.request
@@ -310,74 +312,231 @@ class RubricUnavailableError(RuntimeError):
     tests/test_rubric_resolution_fails_closed.py.
     """
 
-def _base_ref_file(workspace: Path, path: str) -> tuple[Optional[str], Optional[str], list[str]]:
-    """Read a repository file from the PR base ref, not the checkout."""
+
+class BaseFileAbsentError(RubricUnavailableError):
+    """The base commit was read and has no such file.
+
+    The one outcome a caller may answer with a built-in default. An
+    unreadable base commit is a plain RubricUnavailableError and stops the run.
+    """
+
+
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def _pr_base() -> Optional[dict]:
+    """The commit a pull request is judged against, or None outside one.
+
+    Taken from the event GitHub wrote: pull_request.base.sha and
+    base.repo.full_name. Not GITHUB_BASE_REF, which pull_request_review and
+    other PR events do not set, and not a branch name, which in the checkout
+    can be anything the fork wrote. A commit SHA names its content, so
+    whatever remote supplies that object supplies the base itself.
+    """
+    event_path = get_env("GITHUB_EVENT_PATH")
+    if not event_path:
+        return None
+    try:
+        with open(event_path, encoding="utf-8") as f:
+            event = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise RubricUnavailableError(f"Cannot read the event payload {event_path}: {exc}")
+    pr = event.get("pull_request") if isinstance(event, dict) else None
+    if not pr:
+        return None
+    base = pr.get("base") or {}
+    sha = base.get("sha")
+    if not isinstance(sha, str) or not _COMMIT_SHA.fullmatch(sha):
+        raise RubricUnavailableError(
+            "The pull_request event has no usable base commit SHA "
+            f"(pull_request.base.sha = {sha!r}), so the base that governs this "
+            "pull request cannot be identified."
+        )
+    repo = (base.get("repo") or {}).get("full_name")
+    if not isinstance(repo, str) or not _REPO_NAME.fullmatch(repo):
+        raise RubricUnavailableError(
+            "The pull_request event has no usable base repository "
+            f"(pull_request.base.repo.full_name = {repo!r})."
+        )
+    return {"sha": sha, "repo": repo}
+
+
+def _repo_path(workspace: Path, path) -> Optional[str]:
+    """`path` as a repository-relative POSIX path, worked out lexically.
+
+    Never through the filesystem: resolve() would follow a symlink the PR put
+    in the checkout. An absolute path counts only when it names a place
+    inside the workspace; anything that leaves the repository is None.
+    """
+    raw = str(path)
+    if Path(raw).is_absolute():
+        try:
+            raw = os.path.relpath(os.path.normpath(raw), os.path.normpath(str(workspace)))
+        except ValueError:
+            return None  # another drive
+    rel = Path(os.path.normpath(raw)).as_posix()
+    if rel in (".", "..") or rel.startswith("../") or Path(rel).is_absolute():
+        return None
+    return rel
+
+
+def _base_symlink_error(repo_path: str, sha: str) -> RubricUnavailableError:
+    return RubricUnavailableError(
+        f"{repo_path} at base commit {sha} is a symlink. It is not followed "
+        "into anything else, so it cannot govern; commit the file itself."
+    )
+
+
+def _base_file(workspace: Path, base: dict, repo_path: str) -> Optional[str]:
+    """repo_path as committed at the base commit, or None if it has none.
+
+    Git first: objects only (ls-tree, cat-file), no working tree, no
+    filters. A shallow checkout (the README's default) lacks the base commit,
+    so it is fetched by SHA from origin; origin may be any remote, since a
+    SHA can only be satisfied by the base commit itself. When git cannot
+    produce the commit (no repository at the workspace root, fetch refused)
+    the GitHub API is asked instead (_base_file_from_api). A symlink entry is
+    not followed. Only when both sources fail does this raise
+    RubricUnavailableError: a fetch or permission problem must not hand the
+    scan to a weaker policy.
+    """
     import subprocess
 
-    base_ref = get_env("GITHUB_BASE_REF")
-    if not base_ref:
-        return None, None, []
+    sha = base["sha"]
 
-    failures: list[str] = []
-    for ref in (f"origin/{base_ref}", base_ref):
+    def git(*args):
+        # -c safe.directory: the action runs as root inside its container
+        # against a workspace owned by the runner user, so git refuses the
+        # repository as "dubious ownership" and every read fails (verified
+        # live on v2.4.0, when this read fell back to the default pack).
+        return subprocess.run(
+            ["git", "-c", f"safe.directory={workspace}", *args],
+            cwd=str(workspace), capture_output=True, timeout=120,
+            text=True, encoding="utf-8", errors="replace",
+        )
+
+    def why(result):
+        return result.stderr.strip() or f"exit {result.returncode}"
+
+    try:
+        listing = git("ls-tree", "-z", sha, "--", repo_path)
+        failure = why(listing)
+        if listing.returncode != 0:
+            fetch = git("fetch", "--no-tags", "--depth=1", "origin", sha)
+            failure += f" | fetch {sha} from origin: {why(fetch)}"
+            listing = git("ls-tree", "-z", sha, "--", repo_path)
+    except (OSError, subprocess.SubprocessError) as exc:
+        listing, failure = None, str(exc)
+    if listing is None or listing.returncode != 0:
+        return _base_file_from_api(base, repo_path, git_failure=failure)
+
+    entry = listing.stdout.split("\0")[0]
+    meta, _, listed = entry.partition("\t")
+    if listed != repo_path:
+        return None
+    mode, kind, oid = meta.split()
+    if mode == "120000":
+        raise _base_symlink_error(repo_path, sha)
+    if kind != "blob":
+        return None
+    try:
+        blob = git("cat-file", "blob", oid)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RubricUnavailableError(f"Cannot read {repo_path} at base commit {sha}: {exc}")
+    if blob.returncode != 0:
+        raise RubricUnavailableError(f"Cannot read {repo_path} at base commit {sha}: {why(blob)}")
+    return blob.stdout
+
+
+@functools.lru_cache(maxsize=None)
+def _base_repo_api(token: str, full_name: str):
+    """The base repository through the client main() also builds, made
+    once per run and only when git could not produce the base commit."""
+    return Github(auth=Auth.Token(token)).get_repo(full_name)
+
+
+def _base_file_from_api(base: dict, repo_path: str, git_failure: str) -> Optional[str]:
+    """repo_path at the base commit via the contents API, same outcomes as git.
+
+    404 at a commit the API can read is "absent". A symlink is refused as in
+    git: type "symlink", or an answer for another path, which is how the
+    contents API answers a symlink to a file (it serves the target). A
+    directory or submodule is absent. Anything else stops the run, naming
+    the git cause and the API cause.
+    """
+    sha = base["sha"]
+
+    def stop(api_failure):
+        return RubricUnavailableError(
+            f"The base commit {sha} of {base['repo']} cannot be read, so the "
+            "files that govern this pull request cannot be read either. The run "
+            "stops rather than govern with a weaker policy. Fix: give the "
+            "github_token input contents: read on the base repository, or run "
+            "actions/checkout before this step (credentials kept, or "
+            f"fetch-depth: 0). Cause (git): {git_failure} | Cause (GitHub "
+            f"API): {api_failure}"
+        )
+
+    token = get_env("INPUT_GITHUB_TOKEN")
+    if not token:
+        raise stop("no github_token input")
+    try:
+        api = _base_repo_api(token, base["repo"])
+    except Exception as exc:
+        raise stop(exc)
+    try:
+        entry = api.get_contents(repo_path, ref=sha)
+    except Exception as exc:
+        if getattr(exc, "status", None) != 404:
+            raise stop(exc)
         try:
-            result = subprocess.run(
-                # -c safe.directory: the action runs as root inside its
-                # container against a workspace owned by the runner user, so
-                # git refuses the repository as "dubious ownership" and every
-                # read fails. Verified live on v2.4.0: without this the
-                # base-ref lookup returned nothing and the scan fell back to
-                # the default pack, which is the failure this whole path
-                # exists to prevent. Read-only command against a checkout the
-                # runner already made; nothing further is being trusted.
-                ["git", "-c", f"safe.directory={workspace}", "show", f"{ref}:{path}"],
-                cwd=str(workspace), capture_output=True, text=True, timeout=15,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            failures.append(f"{ref}: {exc}")
-            continue
-        if result.returncode == 0:
-            return result.stdout, ref, failures
-        failures.append(f"{ref}: {result.stderr.strip() or f'exit {result.returncode}'}")
-    return None, None, failures
+            api.get_commit(sha)
+        except Exception as commit_exc:
+            raise stop(commit_exc)
+        return None  # the commit is readable and has no such path
+    if isinstance(entry, list) or entry.type in ("dir", "submodule"):
+        return None
+    if entry.type == "symlink" or entry.path != repo_path:
+        raise _base_symlink_error(repo_path, sha)
+    if entry.type != "file":
+        return None
+    try:
+        return entry.decoded_content.decode("utf-8", "replace")
+    except Exception as exc:
+        raise stop(f"{repo_path}: {exc}")
 
 
 def _base_ref_config_packs(workspace: Path) -> list[str]:
-    """Read rubric_packs from .guardspine/config.yml AS OF THE BASE REF.
+    """Read rubric_packs from .guardspine/config.yml AS OF THE BASE COMMIT.
 
     Governance config must not be PR-controlled. actions/checkout leaves the PR
     head in the workspace, so reading the file from disk would let a PR ship a
     pack that matches nothing, point rubric_packs at it, and be judged by a
     policy it wrote for itself (verified: zero findings on obvious payment code).
 
-    Reads the base ref's copy via git instead. If the base ref is unavailable
-    (not a PR, or a shallow clone without it), returns [] -- the scan falls back
-    to the workflow's `rubric:` input rather than trusting the PR's copy.
+    Outside a pull request there is nothing to compare against and this
+    returns []. A base with no config returns []; an unreadable base stops
+    the run (see _base_file).
     """
-    config_text, ref, failures = _base_ref_file(workspace, ".guardspine/config.yml")
-    if config_text is not None:
-        packs = RiskClassifier.parse_config_packs(config_text)
-        if packs:
-            print(f"Rubric packs (from base ref {ref}): {', '.join(packs)}")
-        return packs
-    if not get_env("GITHUB_BASE_REF"):
-        return []  # not a pull_request event; nothing to compare against
-
-    # Say WHY it failed. The first version of this warning did not, so a git
-    # ownership refusal was indistinguishable from a repo that has no config.
-    print(
-        "::warning::Could not read .guardspine/config.yml from the base ref; "
-        "ignoring rubric_packs (the PR's own copy is not trusted). "
-        + " | ".join(failures)
-    )
-    return []
+    base = _pr_base()
+    if base is None:
+        return []
+    config_text = _base_file(workspace, base, ".guardspine/config.yml")
+    if config_text is None:
+        return []
+    packs = RiskClassifier.parse_config_packs(config_text)
+    if packs:
+        print(f"Rubric packs (from base commit {base['sha']}): {', '.join(packs)}")
+    return packs
 
 
 def _trusted_rubric_path(
     workspace: Path, rubric: str, rubrics_dir: Optional[Path] = None,
 ) -> Optional[Path]:
-    """Resolve a rubric from the base ref on PRs, otherwise from the workspace."""
-    if not get_env("GITHUB_BASE_REF"):
+    """Resolve a rubric from the base commit on PRs, otherwise from the workspace."""
+    base = _pr_base()
+    if base is None:
         bases = [workspace]
         if rubrics_dir:
             bases.append(rubrics_dir)
@@ -392,23 +551,17 @@ def _trusted_rubric_path(
     if candidate.is_absolute():
         roots = [Path(".")]
 
-    failures: list[str] = []
-    seen: set[Path] = set()
+    tried: list[str] = []
     for root in roots:
-        base = candidate if candidate.is_absolute() else root / candidate
+        joined = candidate if candidate.is_absolute() else root / candidate
         for ext in ("", ".yaml", ".yml"):
-            path = base if (not ext or base.suffix) else base.with_suffix(ext)
-            path = path.resolve()
-            if path in seen:
-                continue
-            seen.add(path)
-            try:
-                repo_path = path.relative_to(workspace).as_posix()
-            except ValueError:
+            path = joined if (not ext or joined.suffix) else joined.with_suffix(ext)
+            repo_path = _repo_path(workspace, path)
+            if repo_path is None or repo_path in tried:
                 continue  # external files cannot be a PR's governing policy
-            text, _ref, read_failures = _base_ref_file(workspace, repo_path)
+            tried.append(repo_path)
+            text = _base_file(workspace, base, repo_path)
             if text is None:
-                failures.extend(f"{repo_path} ({failure})" for failure in read_failures)
                 continue
 
             import atexit
@@ -422,17 +575,21 @@ def _trusted_rubric_path(
             atexit.register(trusted_path.unlink, missing_ok=True)
             return trusted_path
 
-    raise RubricUnavailableError(
-        f"Rubric '{rubric}' is not available from the base ref, so it "
-        "cannot govern this scan. Refusing the PR's copy is deliberate: a "
-        "pull request must not supply the policy that reviews it. "
-        "Fix: merge the rubric to the default branch first, then it governs "
-        "every later PR -- governance changes by being merged, the same rule "
-        "the rubric_packs list already follows. "
+    if not tried:
+        raise RubricUnavailableError(
+            f"'{rubric}' is outside the repository, so it cannot govern a pull "
+            "request: only files committed at the base commit can."
+        )
+    raise BaseFileAbsentError(
+        f"Rubric '{rubric}' does not exist at the base commit {base['sha']} "
+        f"of {base['repo']}, so it cannot govern this scan. Refusing the PR's "
+        "copy is deliberate: a pull request must not supply the policy that "
+        "reviews it. Fix: merge the rubric to the base branch first, then it "
+        "governs every later PR -- governance changes by being merged, the "
+        "same rule the rubric_packs list already follows. "
         "This previously fell back to the default rubric and exited green, "
         "so five generic rules governed the change while the config named "
-        "something else. "
-        + " | ".join(failures)
+        "something else. Looked for: " + ", ".join(tried)
     )
 
 
@@ -460,23 +617,27 @@ def _governing_rubric_path(
     discovered = RiskClassifier.discover_builtin_rubrics(workspace)
     path = discovered.get(rubric)
     if path:
-        path = path.resolve()
-        shipped_paths = {p.resolve() for p in RiskClassifier.shipped_rubrics().values()}
-        if path in shipped_paths:
+        # Compared as built, not resolve()d: both sides come from
+        # Path(rubric_dir()), and resolving would follow a symlink the PR
+        # placed in a repo rubric directory onto a shipped file.
+        if path in set(shipped.values()):
             return path
         return _trusted_rubric_path(workspace, str(path), rubrics_dir)
     return _trusted_rubric_path(workspace, rubric, rubrics_dir)
 
 
 def _base_ref_policy(workspace: Path, raw: str, label: str) -> Optional[Path]:
-    """The base ref's copy of a policy file, or None (with a warning)."""
+    """The base commit's copy of a policy file, or None (with a warning) when
+    the base commit has no such file. An unreadable base still raises."""
     try:
         return _trusted_rubric_path(workspace, raw)
-    except RubricUnavailableError as exc:
+    except BaseFileAbsentError:
+        base = _pr_base()
         print(
-            f"::warning::{label} '{raw}' could not be read from the base ref, so "
-            "the built-in policy governs this scan (the PR's own copy is not "
-            f"trusted). {exc}"
+            f"::warning::{label} '{raw}' does not exist at the base commit "
+            f"{base['sha']} of {base['repo']}, so the built-in policy governs "
+            "this scan (the PR's own copy is not trusted). Merge the policy "
+            "file to the base branch first; it then governs later pull requests."
         )
         return None
 
@@ -486,14 +647,15 @@ def _governing_policy_paths(
 ) -> tuple[str, Optional[Path]]:
     """Return (decision_policy, risk_policy_path) that govern this scan.
 
-    On a pull request both files come from the base ref, as the rubric does:
-    the workspace is the PR head, and a PR that empties hard_block_rules must
-    not be judged by that copy. A file the base ref lacks falls back to the
-    built-in policy, never to the PR's copy. Outside a PR the workspace is the
-    governed branch and is read as before.
+    On a pull request both files come from the base commit, as the rubric
+    does: the workspace is the PR head, and a PR that empties hard_block_rules
+    must not be judged by that copy. A file the base commit lacks falls back
+    to the built-in policy, never to the PR's copy; an unreadable base stops
+    the run. Outside a PR the workspace is the governed branch and is read as
+    before.
     """
     builtin = decision_policy_raw in {"standard", "strict", "advisory"}
-    if get_env("GITHUB_BASE_REF"):
+    if _pr_base() is not None:
         decision_policy = decision_policy_raw
         if not builtin:
             trusted = _base_ref_policy(workspace, decision_policy_raw, "decision_policy")

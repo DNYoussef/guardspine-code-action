@@ -13,6 +13,7 @@ delimited by a random per-run marker the diff cannot predict.
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -151,10 +152,17 @@ def _run_main(tmp_path, monkeypatch, diff_text: str):
     diff.write_text(diff_text, encoding="utf-8")
     out = tmp_path / "github_output"
     out.write_text("", encoding="utf-8")
-    event = tmp_path / "event.json"
-    event.write_text(json.dumps({"pull_request": {"number": 1}}), encoding="utf-8")
     ws = tmp_path / "ws"
     ws.mkdir()
+    git = ["git", "-c", f"safe.directory={ws}"]
+    subprocess.run([*git, "init", "-q"], cwd=str(ws), check=True, capture_output=True)
+    subprocess.run([*git, "-c", "user.email=t@example.test", "-c", "user.name=t", "commit",
+                    "-q", "--allow-empty", "-m", "base"], cwd=str(ws), check=True, capture_output=True)
+    base_sha = subprocess.run([*git, "rev-parse", "HEAD"], cwd=str(ws), check=True,
+                              capture_output=True, text=True).stdout.strip()
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 1, "base": {
+        "sha": base_sha, "repo": {"full_name": "stub/repo"}}}}), encoding="utf-8")
     for key, value in {
         "GITHUB_WORKSPACE": str(ws), "GITHUB_EVENT_PATH": str(event),
         "GITHUB_REPOSITORY": "stub/repo", "GITHUB_SHA": "0" * 40,

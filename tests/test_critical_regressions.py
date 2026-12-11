@@ -11,6 +11,8 @@ These tests are intentionally strict. They lock behavior for:
 
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -349,13 +351,26 @@ class TestDecisionPolicyResolutionRegression(unittest.TestCase):
     def test_main_resolves_decision_policy_relative_to_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
-            event_path = workspace / "event.json"
-            event_path.write_text(json.dumps({"pull_request": {"number": 7}}), encoding="utf-8")
             policy_path = workspace / "custom-policy.yaml"
             policy_path.write_text(
                 "name: local\nhard_block_rules: []\ncondition_rules: []\nmax_conditions: 2\n",
                 encoding="utf-8",
             )
+            # On a pull request the policy is read from the base commit, so it
+            # is committed there; the event names that commit.
+            git = ["git", "-c", f"safe.directory={workspace}"]
+            subprocess.run([*git, "init", "-q"], cwd=str(workspace), check=True, capture_output=True)
+            subprocess.run([*git, "add", "custom-policy.yaml"], cwd=str(workspace), check=True,
+                           capture_output=True)
+            subprocess.run([*git, "-c", "user.email=t@example.test", "-c", "user.name=t",
+                            "commit", "-qm", "base"], cwd=str(workspace), check=True,
+                           capture_output=True)
+            base_sha = subprocess.run([*git, "rev-parse", "HEAD"], cwd=str(workspace), check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            event_path = workspace / "event.json"
+            event_path.write_text(json.dumps({"pull_request": {
+                "number": 7, "base": {"sha": base_sha, "repo": {"full_name": "o/r"}}}}),
+                encoding="utf-8")
 
             pr = MagicMock()
             pr.number = 7
@@ -436,9 +451,10 @@ class TestDecisionPolicyResolutionRegression(unittest.TestCase):
 
             self.assertEqual(exit_ctx.exception.code, 0)
             called_policy = mock_engine.call_args[0][0]
+            # A PR run hands the engine the base commit's copy of the file.
             self.assertEqual(
-                Path(called_policy).resolve(),
-                policy_path.resolve(),
+                Path(called_policy).read_text(encoding="utf-8"),
+                policy_path.read_text(encoding="utf-8"),
                 "Decision policy must resolve relative to workspace",
             )
 

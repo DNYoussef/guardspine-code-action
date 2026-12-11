@@ -372,7 +372,7 @@ def _repo_with_config(tmp_path, packs, branch="main"):
     return repo
 
 
-def test_ge_packs_are_read_from_a_real_base_ref(tmp_path, monkeypatch):
+def test_ge_packs_are_read_from_a_real_base_ref(tmp_path, monkeypatch, on_pr):
     from entrypoint import _base_ref_config_packs
 
     # Canonical pack names, deliberately. This test is about WHERE the pack
@@ -381,23 +381,23 @@ def test_ge_packs_are_read_from_a_real_base_ref(tmp_path, monkeypatch):
     # DORA pack shipped -- the reader canonicalised it and the test broke for a
     # reason that had nothing to do with base refs.
     repo = _repo_with_config(tmp_path, ["security", "clarity"])
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     assert _base_ref_config_packs(repo) == ["security", "clarity"]
 
 
-def test_ge_a_short_alias_is_canonicalised_on_read(tmp_path, monkeypatch):
+def test_ge_a_short_alias_is_canonicalised_on_read(tmp_path, monkeypatch, on_pr):
     """The behaviour the placeholder above was testing by accident. A repo may
     write the short name; what comes back is the pack that actually governs."""
     from entrypoint import _base_ref_config_packs
 
     repo = _repo_with_config(tmp_path, ["dora"])
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     assert _base_ref_config_packs(repo) == ["dora-ict-requirements"]
 
 
-def test_ge_the_pr_copy_is_not_what_gets_read(tmp_path, monkeypatch):
+def test_ge_the_pr_copy_is_not_what_gets_read(tmp_path, monkeypatch, on_pr):
     """Same repo, but the working tree now says something else. The committed
     base-ref copy is what counts."""
     from entrypoint import _base_ref_config_packs
@@ -406,16 +406,17 @@ def test_ge_the_pr_copy_is_not_what_gets_read(tmp_path, monkeypatch):
     (repo / ".guardspine" / "config.yml").write_text(
         yaml.dump({"rubric_packs": ["attacker-pack"]}), encoding="utf-8",
     )
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     assert _base_ref_config_packs(repo) == ["security"]
 
 
-def test_ge_git_is_told_the_workspace_is_safe(tmp_path, monkeypatch):
+def test_ge_git_is_told_the_workspace_is_safe(tmp_path, monkeypatch, on_pr):
     """Pins the specific fix. The ownership refusal cannot be reproduced
     portably in a test -- it needs two uids -- so the flag that prevents it is
     asserted directly."""
     import subprocess
+    import entrypoint
     from entrypoint import _base_ref_config_packs
 
     seen = []
@@ -424,9 +425,10 @@ def test_ge_git_is_told_the_workspace_is_safe(tmp_path, monkeypatch):
         seen.append(cmd)
         return subprocess.CompletedProcess(cmd, 128, "", "fatal: dubious ownership")
 
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(None, sha="a" * 40)
     monkeypatch.setattr(subprocess, "run", fake_run)
-    _base_ref_config_packs(Path("/github/workspace"))
+    with pytest.raises(entrypoint.RubricUnavailableError):
+        _base_ref_config_packs(Path("/github/workspace"))
 
     assert seen, "git was never invoked"
     for cmd in seen:
@@ -435,16 +437,19 @@ def test_ge_git_is_told_the_workspace_is_safe(tmp_path, monkeypatch):
         )
 
 
-def test_ge_a_failed_read_says_why(tmp_path, monkeypatch, capsys):
+def test_ge_a_failed_read_says_why(tmp_path, monkeypatch, on_pr):
     """A warning that cannot distinguish 'no config' from 'git refused' is how
-    this went unnoticed."""
+    this went unnoticed. Since sec14 round 2 an unreadable base is not a
+    warning at all: it stops the run, and the stop still says why."""
     import subprocess
+    import entrypoint
     from entrypoint import _base_ref_config_packs
 
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(None, sha="a" * 40)
     monkeypatch.setattr(
         subprocess, "run",
         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 128, "", "fatal: dubious ownership"),
     )
-    assert _base_ref_config_packs(Path("/github/workspace")) == []
-    assert "dubious ownership" in capsys.readouterr().out
+    with pytest.raises(entrypoint.RubricUnavailableError) as exc:
+        _base_ref_config_packs(Path("/github/workspace"))
+    assert "dubious ownership" in str(exc.value)

@@ -13,6 +13,7 @@ container action runs with the workspace as its working directory, so a PR
 could add a file called `standard` and replace the default policy.
 """
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -92,9 +93,9 @@ DEC = ".guardspine/decision.yaml"
 RISK = ".guardspine/risk-policy.yaml"
 
 
-def test_a_pr_cannot_empty_the_decision_policy_that_judges_it(tmp_path, monkeypatch):
+def test_a_pr_cannot_empty_the_decision_policy_that_judges_it(tmp_path, monkeypatch, on_pr):
     repo = _repo(tmp_path, {DEC: STRICT_DECISION}, {DEC: EMPTY_DECISION})
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     decision_policy, _ = entrypoint._governing_policy_paths(repo, DEC, None)
     packet = DecisionEngine(decision_policy).decide([SECRET])
@@ -103,9 +104,9 @@ def test_a_pr_cannot_empty_the_decision_policy_that_judges_it(tmp_path, monkeypa
     assert packet.decision == "block", "a hardcoded secret no longer blocks"
 
 
-def test_a_pr_cannot_rewrite_the_risk_policy_that_judges_it(tmp_path, monkeypatch):
+def test_a_pr_cannot_rewrite_the_risk_policy_that_judges_it(tmp_path, monkeypatch, on_pr):
     repo = _repo(tmp_path, {RISK: BASE_RISK}, {RISK: PR_RISK})
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     _, risk_policy_path = entrypoint._governing_policy_paths(repo, "standard", RISK)
 
@@ -113,10 +114,10 @@ def test_a_pr_cannot_rewrite_the_risk_policy_that_judges_it(tmp_path, monkeypatc
     assert _load(risk_policy_path) == BASE_RISK, "the PR's own risk policy judged the PR"
 
 
-def test_a_policy_the_base_ref_lacks_falls_back_to_builtin_loudly(tmp_path, monkeypatch, capsys):
+def test_a_policy_the_base_ref_lacks_falls_back_to_builtin_loudly(tmp_path, monkeypatch, on_pr, capsys):
     """Proposing a policy is fine; being judged by your own proposal is not."""
     repo = _repo(tmp_path, {}, {DEC: EMPTY_DECISION, RISK: PR_RISK})
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     decision_policy, risk_policy_path = entrypoint._governing_policy_paths(repo, DEC, RISK)
 
@@ -133,6 +134,7 @@ def test_outside_a_pull_request_the_workspace_is_trusted(tmp_path, monkeypatch):
     repo = _repo(tmp_path, {DEC: STRICT_DECISION, RISK: BASE_RISK},
                  {DEC: EMPTY_DECISION, RISK: PR_RISK})
     monkeypatch.delenv("GITHUB_BASE_REF", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
 
     decision_policy, risk_policy_path = entrypoint._governing_policy_paths(repo, DEC, RISK)
 
@@ -140,9 +142,9 @@ def test_outside_a_pull_request_the_workspace_is_trusted(tmp_path, monkeypatch):
     assert _load(risk_policy_path) == PR_RISK
 
 
-def test_builtin_names_need_no_base_ref_read(tmp_path, monkeypatch):
+def test_builtin_names_need_no_base_ref_read(tmp_path, monkeypatch, on_pr):
     repo = _repo(tmp_path, {}, {})
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     for name in ("standard", "strict", "advisory"):
         assert entrypoint._governing_policy_paths(repo, name, None) == (name, None)
@@ -167,6 +169,13 @@ def _run_action(tmp_path: Path, repo: Path, **inputs) -> tuple[int, str]:
 
     diff = tmp_path / "pr.diff"
     diff.write_text(SECRET_DIFF, encoding="utf-8")
+    base_sha = subprocess.run(["git", "-c", f"safe.directory={repo}", "rev-parse", "main"],
+                              cwd=str(repo), check=True, capture_output=True,
+                              text=True).stdout.strip()
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {
+        "number": 1, "base": {"ref": "main", "sha": base_sha, "repo": {"full_name": "stub/repo"}},
+    }}), encoding="utf-8")
     out = tmp_path / "github_output"
     out.write_text("", encoding="utf-8")
     drop = ("GITHUB_", "INPUT_", "OPENAI", "ANTHROPIC", "OPENROUTER", "OLLAMA", "PII_SHIELD")
@@ -174,11 +183,10 @@ def _run_action(tmp_path: Path, repo: Path, **inputs) -> tuple[int, str]:
     env.update({
         "PYTHONPATH": os.pathsep.join([str(ROOT / "tests" / "stubs"), str(ROOT)]),
         "GITHUB_WORKSPACE": str(repo),
-        "GITHUB_EVENT_PATH": str(ROOT / "tests" / "fixtures" / "pull_request.json"),
+        "GITHUB_EVENT_PATH": str(event),
         "GITHUB_REPOSITORY": "stub/repo",
         "GITHUB_SHA": "0" * 40,
         "GITHUB_REF": "refs/pull/1/merge",
-        "GITHUB_BASE_REF": "main",
         "GITHUB_OUTPUT": str(out),
         "STUB_DIFF_PATH": str(diff),
         "INPUT_GITHUB_TOKEN": "stub-token",
