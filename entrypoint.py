@@ -397,10 +397,13 @@ def _base_file(workspace: Path, base: dict, repo_path: str) -> Optional[str]:
     """repo_path as committed at the base commit, or None if it has none.
 
     Git only reads, and only objects already in the workspace (ls-tree,
-    cat-file; no working tree, no filters). It never fetches: the image has
-    no https transport for git, and a fetch would write into the user's .git
-    as root. protocol.allow=never also stops the lazy fetch a partial clone
-    would start for a missing object. Whenever git cannot produce the entry
+    cat-file; no working tree, no filters). It never fetches, because a fetch
+    would write into the user's .git as root: GIT_ALLOW_PROTOCOL names no
+    protocol, which outranks every protocol.* setting in any git config and
+    stops the lazy fetch a partial clone would start for a missing object
+    (protocol.allow=never stays as a second line). GIT_NO_REPLACE_OBJECTS
+    keeps a replace ref in the workspace from substituting the content of a
+    base object. Whenever git cannot produce the entry
     or its blob (shallow or partial clone, no repository) the GitHub API is
     asked instead (_base_file_from_api). A symlink entry is not followed.
     Only when both sources fail does this raise (BaseUnreadableError).
@@ -418,6 +421,8 @@ def _base_file(workspace: Path, base: dict, repo_path: str) -> Optional[str]:
             ["git", "-c", f"safe.directory={workspace}", "-c", "protocol.allow=never", *args],
             cwd=str(workspace), capture_output=True, timeout=120,
             text=True, encoding="utf-8", errors="replace",
+            # "none" is no protocol; an empty value would unset it on Windows.
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": "none", "GIT_NO_REPLACE_OBJECTS": "1"},
         )
 
     def why(result):
@@ -530,8 +535,8 @@ def _config_packs(workspace: Path, rubric_explicit: bool) -> tuple[list[str], Op
     """(rubric packs, review gate reason) from the implicit .guardspine/config.yml.
 
     The optional row of the governing-file table: present is used, absent is
-    no config (silent), and a base neither git nor the API can read is a
-    warning, the default packs, and a gate reason that puts a line on the
+    no config (silent), and a base neither git nor the API can read, or a
+    config that is a symlink there, is a warning, the default packs, and a gate reason that puts a line on the
     card and keeps the PR from auto-merging. Explicitly configured files have
     the other row: absent or unreadable stops (_base_governing_file).
 
@@ -543,7 +548,7 @@ def _config_packs(workspace: Path, rubric_explicit: bool) -> tuple[list[str], Op
         return [], None
     try:
         return _base_ref_config_packs(workspace), None
-    except BaseUnreadableError as exc:
+    except RubricUnavailableError as exc:  # unreadable, or a symlink: never stop
         print(f"::warning::{exc}")
         return [], (
             f"The repository config .guardspine/config.yml could not be read at the "

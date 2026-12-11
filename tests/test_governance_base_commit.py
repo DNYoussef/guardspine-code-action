@@ -179,12 +179,15 @@ def test_the_reader_runs_only_reading_git_commands(tmp_path, monkeypatch, api):
 def test_a_partial_clone_reads_a_missing_blob_through_the_api_without_writing(
         tmp_path, monkeypatch, api):
     """`filter: blob:none` checkouts list the base entry but lack its blob.
-    A lazy fetch would write into the repository; the API answers instead."""
+    A lazy fetch would write into the repository; the API answers instead,
+    whatever the repository config or the inherited environment allow."""
     up, base_sha = _upstream(tmp_path, {DEC: STRICT}, {DEC: WEAK})
     _git(up, "config", "uploadpack.allowFilter", "true")
     ws = tmp_path / "ws"
     subprocess.run(["git", "clone", "-q", "--filter=blob:none", "-b", "pr",
                     up.resolve().as_uri(), str(ws)], check=True, capture_output=True)
+    _git(ws, "config", "protocol.file.allow", "always")  # outranks protocol.allow
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     before = _git(ws, "count-objects", "-v")
     _pr_event(tmp_path, monkeypatch, base_sha)
     fake = api(files={DEC: yaml.dump(STRICT)})
@@ -194,6 +197,22 @@ def test_a_partial_clone_reads_a_missing_blob_through_the_api_without_writing(
     assert _policy_name(decision_policy) == "base-strict"
     assert ("contents", DEC, base_sha) in fake.calls, "git fetched the blob instead of asking the API"
     assert _git(ws, "count-objects", "-v") == before, "the reader wrote objects into the repository"
+
+
+def test_a_replace_ref_does_not_change_the_base(tmp_path, monkeypatch):
+    """`git replace` in the workspace must not swap what the base commit holds."""
+    up, base_sha = _upstream(tmp_path, {DEC: STRICT}, {DEC: WEAK})
+    ws = _full_pr_checkout(tmp_path, up)
+    real = _git(ws, "rev-parse", f"{base_sha}:{DEC}")
+    fake = subprocess.run(["git", "-c", f"safe.directory={ws}", "hash-object", "-w", "--stdin"],
+                          cwd=str(ws), input=yaml.dump(WEAK), capture_output=True, text=True,
+                          check=True).stdout.strip()
+    _git(ws, "replace", real, fake)
+    _pr_event(tmp_path, monkeypatch, base_sha)
+
+    decision_policy, _ = entrypoint._governing_policy_paths(ws, DEC, None)
+
+    assert _policy_name(decision_policy) == "base-strict", "a replace ref chose the policy"
 
 
 def test_an_unreadable_base_stops_the_run(tmp_path, monkeypatch):
@@ -279,6 +298,28 @@ def test_config_unreadable_warns_and_gates(tmp_path, monkeypatch, api, capsys):
     assert "::warning::" in capsys.readouterr().out
 
 
+def test_a_symlinked_config_warns_and_gates(tmp_path, monkeypatch, capsys):
+    """The implicit config never stops the run; a symlink is not followed, so
+    it is treated like a config that could not be read."""
+    up, _ = _upstream(tmp_path, {"shared/config.yml": PACKS}, {})
+    _git(up, "checkout", "-q", "main")
+    blob = subprocess.run(["git", "-c", f"safe.directory={up}", "hash-object", "-w", "--stdin"],
+                          cwd=str(up), input="../shared/config.yml", capture_output=True,
+                          text=True, check=True).stdout.strip()
+    _git(up, "update-index", "--add", "--cacheinfo", f"120000,{blob},{CONFIG}")
+    _git(up, "commit", "-qm", "config is a symlink")
+    base_sha = _git(up, "rev-parse", "HEAD")
+    ws = tmp_path / "ws"
+    subprocess.run(["git", "clone", "-q", "--no-checkout", str(up), str(ws)],
+                   check=True, capture_output=True)
+    _pr_event(tmp_path, monkeypatch, base_sha)
+
+    packs, gate = entrypoint._config_packs(ws, rubric_explicit=False)
+
+    assert packs == [] and gate and CONFIG in gate, gate
+    assert "::warning::" in capsys.readouterr().out
+
+
 def test_an_explicit_rubric_skips_the_config_read(tmp_path, monkeypatch):
     """Its pack list would be discarded, so it is not read at all."""
     _pr_event(tmp_path, monkeypatch, SHA)
@@ -327,6 +368,17 @@ def test_deleting_a_rubric_in_the_pr_does_not_choose_another(tmp_path, monkeypat
     _pr_event(tmp_path, monkeypatch, base_sha)
 
     assert _rule_ids(entrypoint._governing_rubric_path(ws, "acme")) == ["BASE-STRICT"]
+
+
+def test_yaml_wins_over_yml_in_one_directory(tmp_path, monkeypatch):
+    up, base_sha = _upstream(tmp_path, {
+        "rubrics/builtin/acme.yml": _rubric("YML"),
+        "rubrics/builtin/acme.yaml": _rubric("YAML"),
+    }, {})
+    ws = _full_pr_checkout(tmp_path, up)
+    _pr_event(tmp_path, monkeypatch, base_sha)
+
+    assert _rule_ids(entrypoint._governing_rubric_path(ws, "acme")) == ["YAML"]
 
 
 def test_a_push_event_still_finds_rubric_names_in_the_workspace(tmp_path, monkeypatch):
