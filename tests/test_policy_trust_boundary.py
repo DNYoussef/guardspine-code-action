@@ -18,6 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,19 +115,16 @@ def test_a_pr_cannot_rewrite_the_risk_policy_that_judges_it(tmp_path, monkeypatc
     assert _load(risk_policy_path) == BASE_RISK, "the PR's own risk policy judged the PR"
 
 
-def test_a_policy_the_base_ref_lacks_falls_back_to_builtin_loudly(tmp_path, monkeypatch, on_pr, capsys):
-    """Proposing a policy is fine; being judged by your own proposal is not."""
+def test_a_policy_the_base_ref_lacks_stops_the_run(tmp_path, monkeypatch, on_pr):
+    """Proposing a policy is fine; being judged by your own proposal is not.
+    Nor by `standard` in its place: a configured policy that is missing stops
+    the run, as v2.7.4 did ("Decision policy file not found")."""
     repo = _repo(tmp_path, {}, {DEC: EMPTY_DECISION, RISK: PR_RISK})
     on_pr(repo)
 
-    decision_policy, risk_policy_path = entrypoint._governing_policy_paths(repo, DEC, RISK)
-
-    assert decision_policy == "standard"
-    assert risk_policy_path is None
-    assert DecisionEngine(decision_policy).decide([SECRET]).decision == "block"
-    out = capsys.readouterr().out
-    assert out.count("::warning::") == 2, out
-    assert DEC in out and RISK in out
+    for args in ((DEC, None), ("standard", RISK)):
+        with pytest.raises(entrypoint.BaseFileAbsentError):
+            entrypoint._governing_policy_paths(repo, *args)
 
 
 def test_outside_a_pull_request_the_workspace_is_trusted(tmp_path, monkeypatch):

@@ -199,7 +199,7 @@ class _GH:
         return _Repo()
 
 
-def _run_main(tmp_path, monkeypatch, diff_text: str):
+def _run_main(tmp_path, monkeypatch, diff_text: str, base_sha=None):
     import os
 
     for key in list(os.environ):
@@ -216,8 +216,8 @@ def _run_main(tmp_path, monkeypatch, diff_text: str):
     subprocess.run([*git, "init", "-q"], cwd=str(ws), check=True, capture_output=True)
     subprocess.run([*git, "-c", "user.email=t@example.test", "-c", "user.name=t", "commit",
                     "-q", "--allow-empty", "-m", "base"], cwd=str(ws), check=True, capture_output=True)
-    base_sha = subprocess.run([*git, "rev-parse", "HEAD"], cwd=str(ws), check=True,
-                              capture_output=True, text=True).stdout.strip()
+    base_sha = base_sha or subprocess.run([*git, "rev-parse", "HEAD"], cwd=str(ws), check=True,
+                                          capture_output=True, text=True).stdout.strip()
     event = tmp_path / "event.json"
     event.write_text(json.dumps({"pull_request": {"number": 1, "base": {
         "sha": base_sha, "repo": {"full_name": "stub/repo"}}}}), encoding="utf-8")
@@ -249,6 +249,18 @@ def test_end_to_end_a_truncated_review_is_not_a_clean_merge_and_does_not_auto_me
 
     assert decision != "merge", "a review of the first 15,000 characters gave a clean merge"
     assert merges == [], "auto_merge merged a PR the models did not fully see"
+
+
+def test_end_to_end_an_unreadable_repository_config_is_not_a_clean_merge(tmp_path, monkeypatch, capsys):
+    """sec14 round 3: the base commit is neither in the checkout nor readable
+    through the API. The implicit config is skipped with a warning, the run
+    continues, and nothing merges by itself."""
+    entrypoint._base_repo_api.cache_clear()  # the API stub here has no contents to give
+    decision, merges = _run_main(tmp_path, monkeypatch, _diff(100), base_sha="c" * 40)
+
+    assert decision != "merge", "an unread repository config still gave a clean merge"
+    assert merges == [], "auto_merge ran although the repository config was not read"
+    assert ".guardspine/config.yml" in capsys.readouterr().out
 
 
 def test_end_to_end_control_a_short_diff_still_auto_merges(tmp_path, monkeypatch):

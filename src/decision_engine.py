@@ -254,7 +254,7 @@ def render_decision_card(packet: DecisionPacket) -> str:
     decision = packet.effective_decision
     render_conditions = list(packet.conditions)
 
-    if packet.review_gate_reason and packet.decision != "block":
+    if packet.review_gate_reason:
         render_conditions.insert(
             0,
             Finding(

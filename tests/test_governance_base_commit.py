@@ -115,35 +115,90 @@ def _policy_name(decision_policy: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# B1: the README's default shallow checkout
+# Round 3, item 1: the reader reads. It never fetches and never writes.
+#
+# The image carries git without its https helpers (Dockerfile), and a fetch
+# that did run would write into the user's .git as root. Git is used only
+# when the base commit is already local; otherwise the contents API answers.
 # ---------------------------------------------------------------------------
 
-def test_a_shallow_checkout_reads_the_base_commit(tmp_path, monkeypatch):
-    up, base_sha = _upstream(tmp_path, {DEC: STRICT}, {DEC: WEAK})
+PACKS = "rubric_packs:\n  - security\n"
+
+
+def test_a_shallow_checkout_without_the_base_commit_asks_the_api(tmp_path, monkeypatch, api):
+    """The README's default depth-1 checkout does not hold the base commit."""
+    up, base_sha = _upstream(tmp_path, {DEC: STRICT, CONFIG: PACKS},
+                             {DEC: WEAK, CONFIG: "rubric_packs: []\n"})
     ws = _shallow_pr_checkout(tmp_path, up)
     _pr_event(tmp_path, monkeypatch, base_sha)
+    fake = api(files={DEC: yaml.dump(STRICT), CONFIG: PACKS})
 
     decision_policy, _ = entrypoint._governing_policy_paths(ws, DEC, None)
 
-    assert _policy_name(decision_policy) == "base-strict", (
-        "the configured policy was replaced because the clone is shallow")
-    assert DecisionEngine(decision_policy).decide([HIGH]).decision == "block"
-
-
-def test_a_shallow_checkout_keeps_the_rubric_packs_from_config(tmp_path, monkeypatch):
-    """README workflow (depth 1) plus .guardspine/config.yml: the packs govern."""
-    up, base_sha = _upstream(tmp_path, {CONFIG: "rubric_packs:\n  - security\n"},
-                             {CONFIG: "rubric_packs: []\n"})
-    ws = _shallow_pr_checkout(tmp_path, up)
-    _pr_event(tmp_path, monkeypatch, base_sha)
-
+    assert _policy_name(decision_policy) == "base-strict"
     assert entrypoint._base_ref_config_packs(ws) == ["security"]
+    assert ("contents", DEC, base_sha) in fake.calls, "git fetched the base instead of asking the API"
+
+
+def _git_subcommand(argv: list) -> str:
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == "-c":
+            next(args, None)
+            continue
+        return arg
+    return ""
+
+
+def test_the_reader_runs_only_reading_git_commands(tmp_path, monkeypatch, api):
+    up, base_sha = _upstream(tmp_path, {DEC: STRICT, CONFIG: PACKS}, {DEC: WEAK})
+    workspaces = []
+    for name, make in (("full", _full_pr_checkout), ("shallow", _shallow_pr_checkout)):
+        (tmp_path / name).mkdir()
+        workspaces.append(make(tmp_path / name, up))
+    _pr_event(tmp_path, monkeypatch, base_sha)
+    api(files={DEC: yaml.dump(STRICT), CONFIG: PACKS})
+    seen = []
+    real_run = subprocess.run
+
+    def recording_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "git":
+            seen.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    for ws in workspaces:
+        entrypoint._governing_policy_paths(ws, DEC, None)
+        entrypoint._base_ref_config_packs(ws)
+
+    assert seen, "git was never run"
+    used = {_git_subcommand(cmd) for cmd in seen}
+    assert used <= {"ls-tree", "cat-file", "rev-parse"}, f"the reader ran {used}"
+
+
+def test_a_partial_clone_reads_a_missing_blob_through_the_api_without_writing(
+        tmp_path, monkeypatch, api):
+    """`filter: blob:none` checkouts list the base entry but lack its blob.
+    A lazy fetch would write into the repository; the API answers instead."""
+    up, base_sha = _upstream(tmp_path, {DEC: STRICT}, {DEC: WEAK})
+    _git(up, "config", "uploadpack.allowFilter", "true")
+    ws = tmp_path / "ws"
+    subprocess.run(["git", "clone", "-q", "--filter=blob:none", "-b", "pr",
+                    up.resolve().as_uri(), str(ws)], check=True, capture_output=True)
+    before = _git(ws, "count-objects", "-v")
+    _pr_event(tmp_path, monkeypatch, base_sha)
+    fake = api(files={DEC: yaml.dump(STRICT)})
+
+    decision_policy, _ = entrypoint._governing_policy_paths(ws, DEC, None)
+
+    assert _policy_name(decision_policy) == "base-strict"
+    assert ("contents", DEC, base_sha) in fake.calls, "git fetched the blob instead of asking the API"
+    assert _git(ws, "count-objects", "-v") == before, "the reader wrote objects into the repository"
 
 
 def test_an_unreadable_base_stops_the_run(tmp_path, monkeypatch):
     up, base_sha = _upstream(tmp_path, {DEC: STRICT}, {DEC: WEAK})
-    ws = _shallow_pr_checkout(tmp_path, up)
-    _git(ws, "remote", "remove", "origin")  # nothing to fetch the base from
+    ws = _shallow_pr_checkout(tmp_path, up)  # no base commit, and no token for the API
     _pr_event(tmp_path, monkeypatch, base_sha)
 
     with pytest.raises(entrypoint.RubricUnavailableError) as exc:
@@ -154,27 +209,145 @@ def test_an_unreadable_base_stops_the_run(tmp_path, monkeypatch):
 
 
 def test_an_unreadable_base_stops_config_reads_too(tmp_path, monkeypatch):
-    """Ignoring rubric_packs because a fetch failed is the same fail-open."""
-    up, base_sha = _upstream(tmp_path, {CONFIG: "rubric_packs:\n  - security\n"}, {})
+    """The raw reader never turns "unreadable" into "absent"."""
+    up, base_sha = _upstream(tmp_path, {CONFIG: PACKS}, {})
     ws = _shallow_pr_checkout(tmp_path, up)
-    _git(ws, "remote", "remove", "origin")
     _pr_event(tmp_path, monkeypatch, base_sha)
 
     with pytest.raises(entrypoint.RubricUnavailableError):
         entrypoint._base_ref_config_packs(ws)
 
 
-def test_a_policy_absent_at_a_readable_base_warns_as_a_policy(tmp_path, monkeypatch, capsys):
-    up, base_sha = _upstream(tmp_path, {}, {DEC: WEAK})
+# ---------------------------------------------------------------------------
+# Round 3, item 2: one table for a governing file that cannot be had
+#
+#   explicitly configured (rubric, risk_policy, custom decision_policy):
+#       present -> use it; absent -> STOP; base unreadable -> STOP
+#   implicit .guardspine/config.yml:
+#       present -> use it; absent -> no config, silent;
+#       base unreadable -> warn, defaults, a line on the card, no auto-merge
+# ---------------------------------------------------------------------------
+
+RISK = ".guardspine/risk-policy.yaml"
+
+
+def test_an_absent_configured_policy_stops_and_says_so(tmp_path, monkeypatch, capsys):
+    """v2.7.4 stopped on a missing policy file; standard is weaker."""
+    up, base_sha = _upstream(tmp_path, {}, {DEC: WEAK, RISK: {"size_thresholds": {}}})
+    ws = _full_pr_checkout(tmp_path, up)
+    _write(ws, {"policies/strict.yaml": STRICT})  # e.g. a policy repo checked out inside
+    _pr_event(tmp_path, monkeypatch, base_sha)
+
+    for args, label, path in (((DEC, None), "decision_policy", DEC),
+                              (("standard", RISK), "risk_policy", RISK),
+                              (("policies/strict.yaml", None), "decision_policy",
+                               "policies/strict.yaml")):
+        with pytest.raises(entrypoint.RubricUnavailableError) as exc:
+            entrypoint._governing_policy_paths(ws, *args)
+        msg = str(exc.value)
+        assert label in msg and path in msg and base_sha in msg, msg
+        assert "merge" in msg.lower(), "the stop does not say how to fix it"
+        assert "Rubric" not in msg, "a policy stop should not describe a rubric"
+    assert "standard" not in capsys.readouterr().out
+
+
+def test_config_absent_at_the_base_is_silent(tmp_path, monkeypatch, capsys):
+    up, base_sha = _upstream(tmp_path, {}, {CONFIG: PACKS})
     ws = _full_pr_checkout(tmp_path, up)
     _pr_event(tmp_path, monkeypatch, base_sha)
 
-    decision_policy, _ = entrypoint._governing_policy_paths(ws, DEC, None)
+    assert entrypoint._config_packs(ws, rubric_explicit=False) == ([], None)
+    assert "::warning::" not in capsys.readouterr().out
 
-    assert decision_policy == "standard"
-    out = capsys.readouterr().out
-    assert "::warning::" in out and DEC in out and base_sha in out, out
-    assert "Rubric" not in out, "a policy warning should not describe a rubric"
+
+def test_config_present_at_the_base_is_used(tmp_path, monkeypatch):
+    up, base_sha = _upstream(tmp_path, {CONFIG: PACKS}, {CONFIG: "rubric_packs: []\n"})
+    ws = _full_pr_checkout(tmp_path, up)
+    _pr_event(tmp_path, monkeypatch, base_sha)
+
+    assert entrypoint._config_packs(ws, rubric_explicit=False) == (["security"], None)
+
+
+def test_config_unreadable_warns_and_gates(tmp_path, monkeypatch, api, capsys):
+    ws = _no_repository(tmp_path, monkeypatch)
+    api(error=_Status(403))
+
+    packs, gate = entrypoint._config_packs(ws, rubric_explicit=False)
+
+    assert packs == []
+    assert gate and CONFIG in gate and SHA in gate, gate
+    assert "::warning::" in capsys.readouterr().out
+
+
+def test_an_explicit_rubric_skips_the_config_read(tmp_path, monkeypatch):
+    """Its pack list would be discarded, so it is not read at all."""
+    _pr_event(tmp_path, monkeypatch, SHA)
+
+    def no_read(*args, **kwargs):
+        raise AssertionError("config.yml was read although an explicit rubric discards it")
+
+    monkeypatch.setattr(entrypoint, "_base_file", no_read)
+    assert entrypoint._config_packs(tmp_path, rubric_explicit=True) == ([], None)
+
+
+def test_the_config_gate_shows_on_every_card():
+    """The line saying the repository config was not read must reach the card
+    whatever the decision; before round 3 a blocked card dropped gate reasons."""
+    from src.decision_engine import DecisionPacket, render_decision_card
+
+    reason = "Repository config could not be read at the base commit."
+    for decision in ("merge", "merge-with-conditions", "block"):
+        packet = DecisionPacket(decision=decision, requires_approval=True,
+                                review_gate_reason=reason, hard_blocks=[HIGH])
+        card = render_decision_card(packet).replace("\\", "")
+        assert reason in card, decision
+
+
+# ---------------------------------------------------------------------------
+# Round 3, item 3: a rubric name means fixed paths at the base commit
+# ---------------------------------------------------------------------------
+
+def _rubric(rule_id: str) -> dict:
+    return {"name": "acme", "version": "1", "rules": [{
+        "id": rule_id, "severity": "critical", "name": "n", "description": "d",
+        "patterns": ["api_key"]}]}
+
+
+def _rule_ids(path) -> list:
+    return [r["id"] for r in yaml.safe_load(Path(path).read_text(encoding="utf-8"))["rules"]]
+
+
+def test_deleting_a_rubric_in_the_pr_does_not_choose_another(tmp_path, monkeypatch):
+    up, base_sha = _upstream(tmp_path, {
+        "rubrics/builtin/acme.yaml": _rubric("BASE-STRICT"),
+        ".guardspine/rubrics/builtin/acme.yaml": _rubric("BASE-WEAK"),
+    }, {})
+    ws = _full_pr_checkout(tmp_path, up)
+    (ws / "rubrics" / "builtin" / "acme.yaml").unlink()  # the PR deletes the strict copy
+    _pr_event(tmp_path, monkeypatch, base_sha)
+
+    assert _rule_ids(entrypoint._governing_rubric_path(ws, "acme")) == ["BASE-STRICT"]
+
+
+def test_a_push_event_still_finds_rubric_names_in_the_workspace(tmp_path, monkeypatch):
+    """Outside a pull request the workspace is the governed branch: names
+    resolve by discovery there, as before round 3."""
+    up, _ = _upstream(tmp_path, {}, {".guardspine/rubrics/builtin/acme.yaml": _rubric("BRANCH")})
+    ws = _full_pr_checkout(tmp_path, up)
+    event = tmp_path / "push.json"
+    event.write_text(json.dumps({"ref": "refs/heads/pr"}), encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+
+    assert _rule_ids(entrypoint._governing_rubric_path(ws, "acme")) == ["BRANCH"]
+
+
+def test_deleting_the_only_definition_in_the_pr_still_resolves_the_base(tmp_path, monkeypatch):
+    up, base_sha = _upstream(tmp_path, {".codeguard/rubrics/builtin/acme.yml": _rubric("BASE")}, {})
+    ws = _full_pr_checkout(tmp_path, up)
+    (ws / ".codeguard" / "rubrics" / "builtin" / "acme.yml").unlink()
+    _pr_event(tmp_path, monkeypatch, base_sha)
+
+    assert _rule_ids(entrypoint._governing_rubric_path(ws, "acme")) == ["BASE"]
 
 
 # ---------------------------------------------------------------------------
@@ -426,15 +599,13 @@ def test_without_a_repository_the_api_supplies_the_base_files(tmp_path, monkeypa
     assert fake.calls.count("client") == 1, "the client is made once"
 
 
-def test_an_api_404_at_a_readable_commit_is_absent(tmp_path, monkeypatch, api, capsys):
+def test_an_api_404_at_a_readable_commit_is_absent(tmp_path, monkeypatch, api):
     ws = _no_repository(tmp_path, monkeypatch)
     api(files={})
 
-    decision_policy, _ = entrypoint._governing_policy_paths(ws, DEC, None)
-
-    assert decision_policy == "standard"
-    assert "::warning::" in capsys.readouterr().out
     assert entrypoint._base_ref_config_packs(ws) == []
+    with pytest.raises(entrypoint.BaseFileAbsentError):  # a configured policy: stop
+        entrypoint._governing_policy_paths(ws, DEC, None)
 
 
 def test_an_api_symlink_is_refused(tmp_path, monkeypatch, api):
@@ -467,7 +638,7 @@ def test_both_sources_failing_stops_naming_both(tmp_path, monkeypatch, api):
 
 def test_the_api_is_never_asked_when_git_succeeds(tmp_path, monkeypatch, api):
     up, base_sha = _upstream(tmp_path, {DEC: STRICT, CONFIG: "rubric_packs:\n  - security\n"}, {})
-    ws = _shallow_pr_checkout(tmp_path, up)
+    ws = _full_pr_checkout(tmp_path, up)
     _pr_event(tmp_path, monkeypatch, base_sha)
     fake = api(files={DEC: yaml.dump(WEAK)})
 
