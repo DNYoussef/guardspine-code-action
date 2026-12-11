@@ -736,6 +736,11 @@ class RiskClassifier:
         size_score = self._score_size(analysis)
         deterministic_score = max(file_score, zone_score, size_score)
         protect_deterministic_escalation = deterministic_score >= 3
+        # Model consensus may soften zone findings only when the models read
+        # the whole diff: a truncated review cannot vouch for the part it
+        # never saw.
+        keep_zone_severity = protect_deterministic_escalation or bool(
+            (analysis.get("review_coverage") or {}).get("truncated"))
 
         # Collect findings
         findings = self._collect_findings(files, sensitive_zones)
@@ -803,7 +808,7 @@ class RiskClassifier:
             # approval is untrusted evidence and cannot bypass human review.
             for f in findings:
                 if f.zone and not f.rule_id.startswith("RUBRIC"):
-                    if protect_deterministic_escalation:
+                    if keep_zone_severity:
                         continue
                     original = f.severity
                     f.severity = self._downgrade_severity(f.severity)
@@ -859,7 +864,7 @@ class RiskClassifier:
             # L3/L4 escalations remain enforced.
             for f in findings:
                 if f.zone and not f.rule_id.startswith("RUBRIC"):
-                    if protect_deterministic_escalation:
+                    if keep_zone_severity:
                         continue
                     f.severity = self._downgrade_severity(f.severity)
             mmr = analysis.get("multi_model_review", {})

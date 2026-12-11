@@ -175,6 +175,9 @@ class BundleGenerator:
                 "provider": r.get("provider", ""),
                 "model_id": r.get("model_id", r.get("model_name", "")),
                 "prompt_hash": r.get("prompt_hash", ""),
+                # The random delimiter inside the prompt, so prompt_hash can be
+                # recomputed from the diff and the prompt template.
+                "diff_marker": r.get("diff_marker", ""),
                 "response_hash": r.get("response_hash", ""),
                 # Every sealed entry says whether the attempt failed, by the one
                 # shared definition (analyzer.review_failed).

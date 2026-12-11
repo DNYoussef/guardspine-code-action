@@ -101,6 +101,64 @@ def test_cross_check_rounds_use_their_own_smaller_cap(monkeypatch):
     assert result.consensus_risk != "approve"
 
 
+def _zone_analysis(consensus: str, truncated: bool) -> dict:
+    return {
+        "files": [{"path": "src/utils.py", "hunks": []}],
+        "sensitive_zones": [{"zone": "config", "file": "src/utils.py", "line": 10}],
+        "lines_added": 3, "lines_removed": 0,
+        "consensus_risk": consensus, "agreement_score": 1.0,
+        "review_coverage": {"complete": not truncated, "truncated": truncated},
+    }
+
+
+def test_a_truncated_review_does_not_soften_findings_it_never_saw():
+    """'comment' single-downgrades lower-tier zone findings. When the models
+    saw only part of the diff, the finding may sit in the part they never read."""
+    from src.risk_classifier import RiskClassifier
+
+    def severity(consensus, truncated):
+        result = RiskClassifier(rubric="default").classify(_zone_analysis(consensus, truncated))
+        return next(f["severity"] for f in result["findings"] if f.get("zone") == "config")
+
+    untouched = severity("", False)
+    for consensus in ("comment", "approve"):
+        assert severity(consensus, False) != untouched, f"control: a full {consensus} softens it"
+        assert severity(consensus, True) == untouched, f"a partial {consensus} softened a finding"
+
+
+def test_the_prompt_hash_can_be_recomputed_from_the_bundle(monkeypatch):
+    """prompt_hash is sealed into the evidence bundle. With a random marker in
+    every prompt, a verifier needs the marker to recompute it."""
+    import hashlib
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from src.bundle_generator import BundleGenerator
+
+    monkeypatch.setattr(DiffAnalyzer, "_call_provider", _verdict("approve"))
+    diff = _diff(100)
+    result = _analyzer(2).analyze(diff)
+    pr = SimpleNamespace(number=1, title="t", created_at=datetime.now(timezone.utc),
+                         user=SimpleNamespace(login="u"),
+                         base=SimpleNamespace(ref="main"), head=SimpleNamespace(ref="f"))
+    bundle = BundleGenerator().create_bundle(
+        pr=pr, analysis=result,
+        risk_result={"risk_tier": "L2", "risk_drivers": [], "findings": [],
+                     "rationale": "r", "decision": "merge"},
+        repository="o/r", commit_sha="abc1234567890",
+    )
+    sealed = next(e for e in bundle["events"]
+                  if e["event_type"] == "analysis_completed")["data"]["reviews_sealed"]
+    assert sealed, "no reviews were sealed"
+
+    verifier = DiffAnalyzer.__new__(DiffAnalyzer)  # only what the bundle and the code say
+    for review in sealed:
+        verifier.__dict__["_diff_marker"] = review["diff_marker"]
+        prompt = verifier._build_review_prompt(diff, result.sensitive_zones, "default", True)
+        digest = "sha256:" + hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        assert digest == review["prompt_hash"]
+
+
 def test_the_comment_says_what_the_models_did_not_see():
     """All models answered, so "2 of 2 models reviewed" alone would read as
     full coverage. The note must name the truncation."""

@@ -1227,6 +1227,7 @@ class DiffAnalyzer:
                     parsed["provider"] = provider
                     parsed["model_id"] = meta.get("model_id", model)
                     parsed["prompt_hash"] = prompt_hashes[idx]
+                    parsed["diff_marker"] = self._diff_marker
                     parsed["response_hash"] = f"sha256:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
                     parsed["raw_response"] = raw[:500]
                     reviews[idx] = self._note_attempt(
@@ -1467,6 +1468,7 @@ Respond only through the required structured verdict schema:
             parsed["provider"] = provider
             parsed["model_id"] = meta.get("model_id", model)
             parsed["prompt_hash"] = prompt_hash
+            parsed["diff_marker"] = self._diff_marker
             parsed["response_hash"] = f"sha256:{hashlib.sha256(response.encode('utf-8')).hexdigest()}"
             parsed["raw_response"] = response[:500]  # Truncate for storage
             return self._note_attempt(self._with_serving_host(parsed, provider, meta), provider, 1)
@@ -1792,6 +1794,7 @@ Respond ONLY with the structured object above."""
             review["model_id"] = model_id
         if prompt_hash:
             review["prompt_hash"] = prompt_hash
+            review["diff_marker"] = self._diff_marker
         if response_hash:
             review["response_hash"] = response_hash
         if error:
