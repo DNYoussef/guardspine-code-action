@@ -627,6 +627,10 @@ guardspine-verify evidence-bundle.json
 
 This section is for AI agents (Claude Code, Codex CLI, Gemini CLI, Aider, etc.) that are asked to set up code governance.
 
+### Install with your own model keys
+
+Follow [install/AGENTS.md](install/AGENTS.md). It starts with a human-only step: a repository admin approves the install, creates the model key and sets it as a GitHub secret, and picks OpenRouter (GitHub-hosted runner) or Ollama (a self-hosted runner they approve). Then the agent runs one helper command per step, pinned to v2.8.0, and never sees a key value. A paste-ready prompt is in [install/AGENT-PROMPT.txt](install/AGENT-PROMPT.txt).
+
 ### Agent Installation Instructions
 
 When a user asks you to "add code governance" or "set up GuardSpine", execute these steps:
