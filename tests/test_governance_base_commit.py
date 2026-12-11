@@ -215,6 +215,24 @@ def test_a_replace_ref_does_not_change_the_base(tmp_path, monkeypatch):
     assert _policy_name(decision_policy) == "base-strict", "a replace ref chose the policy"
 
 
+def test_inherited_git_variables_do_not_redirect_the_reader(tmp_path, monkeypatch):
+    """GIT_DIR or GIT_OBJECT_DIRECTORY from the environment would make git
+    answer from another repository; the reader passes no GIT_* variable on."""
+    up, base_sha = _upstream(tmp_path, {DEC: STRICT}, {DEC: WEAK})
+    ws = _full_pr_checkout(tmp_path, up)
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q")
+    _pr_event(tmp_path, monkeypatch, base_sha)
+
+    for name, value in (("GIT_DIR", other / ".git"),
+                        ("GIT_OBJECT_DIRECTORY", other / ".git" / "objects")):
+        with monkeypatch.context() as m:
+            m.setenv(name, str(value))
+            decision_policy, _ = entrypoint._governing_policy_paths(ws, DEC, None)
+        assert _policy_name(decision_policy) == "base-strict", name
+
+
 def test_an_unreadable_base_stops_the_run(tmp_path, monkeypatch):
     up, base_sha = _upstream(tmp_path, {DEC: STRICT}, {DEC: WEAK})
     ws = _shallow_pr_checkout(tmp_path, up)  # no base commit, and no token for the API
@@ -622,8 +640,6 @@ def api(monkeypatch, tmp_path):
         return fake
 
     _clear_api_cache()
-    # A bare directory must stay "no repository", whatever is above tmp_path.
-    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     yield install
     _clear_api_cache()
 

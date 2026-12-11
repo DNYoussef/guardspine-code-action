@@ -403,7 +403,12 @@ def _base_file(workspace: Path, base: dict, repo_path: str) -> Optional[str]:
     stops the lazy fetch a partial clone would start for a missing object
     (protocol.allow=never stays as a second line). GIT_NO_REPLACE_OBJECTS
     keeps a replace ref in the workspace from substituting the content of a
-    base object. Whenever git cannot produce the entry
+    base object. No other GIT_* variable is passed on, so the environment
+    cannot point git at another repository or object store (GIT_DIR,
+    GIT_OBJECT_DIRECTORY, ...) or inject config; safe.directory comes in
+    through -c. The limit: an earlier workflow step that writes into the
+    repository's own .git (alternates, config, objects) is outside what this
+    reader defends against. Whenever git cannot produce the entry
     or its blob (shallow or partial clone, no repository) the GitHub API is
     asked instead (_base_file_from_api). A symlink entry is not followed.
     Only when both sources fail does this raise (BaseUnreadableError).
@@ -421,8 +426,10 @@ def _base_file(workspace: Path, base: dict, repo_path: str) -> Optional[str]:
             ["git", "-c", f"safe.directory={workspace}", "-c", "protocol.allow=never", *args],
             cwd=str(workspace), capture_output=True, timeout=120,
             text=True, encoding="utf-8", errors="replace",
-            # "none" is no protocol; an empty value would unset it on Windows.
-            env={**os.environ, "GIT_ALLOW_PROTOCOL": "none", "GIT_NO_REPLACE_OBJECTS": "1"},
+            # No inherited GIT_* variable; "none" is no protocol (an empty
+            # value would unset it on Windows).
+            env={**{k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")},
+                 "GIT_ALLOW_PROTOCOL": "none", "GIT_NO_REPLACE_OBJECTS": "1"},
         )
 
     def why(result):
