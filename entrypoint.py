@@ -830,12 +830,20 @@ def main():
     audit_findings = _map_findings(findings)
     engine = DecisionEngine(decision_policy)
     decision_packet = engine.decide(audit_findings)
-    requires_approval = tier_exceeds_threshold or decision_packet.decision != "merge"
+    coverage = analysis.get("review_coverage") or {}
     review_gate_reason = None
-    if tier_exceeds_threshold and decision_packet.decision == "merge":
-        review_gate_reason = (
-            f"Risk tier {risk_tier} exceeds threshold {risk_threshold}. Human review required."
-        )
+    if decision_packet.decision == "merge":
+        if tier_exceeds_threshold:
+            review_gate_reason = (
+                f"Risk tier {risk_tier} exceeds threshold {risk_threshold}. Human review required."
+            )
+        elif coverage.get("truncated"):
+            # A clean merge (and auto_merge) needs a review of the whole diff.
+            review_gate_reason = (
+                f"AI review saw only the first {coverage.get('reviewed_chars')} of "
+                f"{coverage.get('diff_chars')} characters of the diff. Human review required."
+            )
+    requires_approval = decision_packet.decision != "merge" or review_gate_reason is not None
 
     decision_packet.risk_tier = risk_tier
     decision_packet.threshold = risk_threshold

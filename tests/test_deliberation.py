@@ -206,7 +206,7 @@ class TestDeliberation(unittest.TestCase):
         self.assertIn("Reviewer 1", prompt)
         self.assertIn("request_changes", prompt)
         self.assertIn("SQL injection risk", prompt)
-        self.assertIn("```diff", prompt)
+        self.assertIn(f"BEGIN {analyzer._diff_marker}\n", prompt)  # sec14 TRUNCCOVER: no ``` fence
 
     def test_should_exit_early_logic(self):
         """Unit test _should_exit_early edge cases."""

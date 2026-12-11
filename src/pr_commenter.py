@@ -256,6 +256,9 @@ class PRCommenter:
         skipped = review_coverage.get("skipped")
         if skipped:
             note += f"; {skipped} configured model(s) skipped (no provider key in this run)"
+        if review_coverage.get("truncated"):
+            note += (f"; they saw the first {review_coverage.get('reviewed_chars')} of "
+                     f"{review_coverage.get('diff_chars')} characters of the diff")
         return note
 
     def post_decision_card(
