@@ -210,10 +210,12 @@ class DecisionEngine:
 _MD_PUNCT = re.compile(r"([!-/:-@\[-`{-~])")  # all ASCII punctuation
 _LINE_BREAK = re.compile(r"\r\n|[\r\n]")
 # A word that stays text: runs of letters joined by ' or -, with plain
-# sentence punctuation at its edges. No digits. Group 1 is the word itself.
+# sentence punctuation at its edges. Group 1 is the word itself; \w also
+# admits numeric characters (superscripts, Roman numerals), so _md_text
+# additionally requires isalpha() of every character but ' and -.
 _PLAIN_WORD = re.compile(r"[(\"']*([^\W\d_]+(?:['-][^\W\d_]+)*)[)\"'.,;:!?]*")
-# A run of 7 or more letters a-f could be a commit SHA.
-_HEX_RUN = re.compile(r"(?:^|['-])[a-f]{7,}(?:$|['-])", re.IGNORECASE)
+# 7 or more letters a-f anywhere in a word could be a commit SHA.
+_HEX_RUN = re.compile(r"[a-f]{7,}", re.IGNORECASE)
 
 
 def _md_code(text: Any) -> str:
@@ -248,10 +250,12 @@ def _md_text(text: Any) -> str:
     out = []
     for token in re.split(r"(\s+)", _LINE_BREAK.sub(" ", str(text))):
         plain = _PLAIN_WORD.fullmatch(token)
+        letters = plain.group(1) if plain else ""
         word = token.rstrip(".,;:!?")
         if not token or token.isspace():
             out.append(token)
-        elif (plain and not _HEX_RUN.search(plain.group(1))) or not any(c.isalnum() for c in token):
+        elif (letters and all(c.isalpha() or c in "'-" for c in letters)
+              and not _HEX_RUN.search(letters)) or not any(c.isalnum() for c in token):
             out.append(_MD_PUNCT.sub(r"\\\1", token))
         else:
             out.append(_md_code(word) + _MD_PUNCT.sub(r"\\\1", token[len(word):]))

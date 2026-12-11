@@ -303,6 +303,10 @@ def test_only_plain_words_stay_text():
         "CVE-2024-1234": "`CVE-2024-1234`",
         "TICKET-AB12": "`TICKET-AB12`",
         "x - y": "x \\- y",
+        "BUG\u00b2": "`BUG\u00b2`",  # superscript two: numeric, not a letter
+        "BUG\u2167": "`BUG\u2167`",  # Roman numeral eight: numeric, not a letter
+        "\u00f6deadbeef": "`\u00f6deadbeef`",  # a hex run after a non-ASCII letter
+        "Gr\u00fc\u00dfe": "Gr\u00fc\u00dfe",  # ordinary non-ASCII letters stay text
         "decade-old facade": "decade\\-old facade",
         "Rename my_var in src/app.py, then retry.":
             "Rename `my_var` in `src/app.py`\\, then retry\\.",
