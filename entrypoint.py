@@ -468,6 +468,61 @@ def _governing_rubric_path(
     return _trusted_rubric_path(workspace, rubric, rubrics_dir)
 
 
+def _base_ref_policy(workspace: Path, raw: str, label: str) -> Optional[Path]:
+    """The base ref's copy of a policy file, or None (with a warning)."""
+    try:
+        return _trusted_rubric_path(workspace, raw)
+    except RubricUnavailableError as exc:
+        print(
+            f"::warning::{label} '{raw}' could not be read from the base ref, so "
+            "the built-in policy governs this scan (the PR's own copy is not "
+            f"trusted). {exc}"
+        )
+        return None
+
+
+def _governing_policy_paths(
+    workspace: Path, decision_policy_raw: str, risk_policy_raw: Optional[str],
+) -> tuple[str, Optional[Path]]:
+    """Return (decision_policy, risk_policy_path) that govern this scan.
+
+    On a pull request both files come from the base ref, as the rubric does:
+    the workspace is the PR head, and a PR that empties hard_block_rules must
+    not be judged by that copy. A file the base ref lacks falls back to the
+    built-in policy, never to the PR's copy. Outside a PR the workspace is the
+    governed branch and is read as before.
+    """
+    builtin = decision_policy_raw in {"standard", "strict", "advisory"}
+    if get_env("GITHUB_BASE_REF"):
+        decision_policy = decision_policy_raw
+        if not builtin:
+            trusted = _base_ref_policy(workspace, decision_policy_raw, "decision_policy")
+            decision_policy = str(trusted) if trusted else "standard"
+        risk_policy_path = (
+            _base_ref_policy(workspace, risk_policy_raw, "risk_policy") if risk_policy_raw else None
+        )
+        return decision_policy, risk_policy_path
+
+    decision_policy = decision_policy_raw
+    risk_policy_path = resolve_path(risk_policy_raw, workspace)
+
+    if not builtin:
+        resolved_policy = resolve_existing_file(
+            decision_policy_raw,
+            bases=[workspace],
+            extensions=("", ".yaml", ".yml"),
+        )
+        if not resolved_policy:
+            print(f"::error::Decision policy file not found: {decision_policy_raw}")
+            sys.exit(1)
+        decision_policy = str(resolved_policy)
+
+    if risk_policy_path and not risk_policy_path.exists():
+        print(f"::error::Risk policy file not found: {risk_policy_path}")
+        sys.exit(1)
+    return decision_policy, risk_policy_path
+
+
 def main():
     """Main entrypoint for the action."""
     # Parse inputs from environment (set by GitHub Actions)
@@ -556,24 +611,10 @@ def main():
     # Policy and rubric locations
     workspace = Path(get_env("GITHUB_WORKSPACE", ".")).resolve()
     rubrics_dir = resolve_path(get_env("INPUT_RUBRICS_DIR", ".guardspine/rubrics"), workspace)
-    risk_policy_path = resolve_path(get_env("INPUT_RISK_POLICY"), workspace)
     bundle_dir = resolve_path(get_env("INPUT_BUNDLE_DIR", ".guardspine/bundles"), workspace) or (workspace / ".guardspine" / "bundles")
-    decision_policy = decision_policy_raw
-
-    if decision_policy_raw not in {"standard", "strict", "advisory"}:
-        resolved_policy = resolve_existing_file(
-            decision_policy_raw,
-            bases=[workspace],
-            extensions=("", ".yaml", ".yml"),
-        )
-        if not resolved_policy:
-            print(f"::error::Decision policy file not found: {decision_policy_raw}")
-            sys.exit(1)
-        decision_policy = str(resolved_policy)
-
-    if risk_policy_path and not risk_policy_path.exists():
-        print(f"::error::Risk policy file not found: {risk_policy_path}")
-        sys.exit(1)
+    decision_policy, risk_policy_path = _governing_policy_paths(
+        workspace, decision_policy_raw, get_env("INPUT_RISK_POLICY"),
+    )
 
     # Load event data
     with open(get_env("GITHUB_EVENT_PATH")) as f:

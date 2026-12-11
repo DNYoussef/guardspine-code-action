@@ -90,9 +90,12 @@ _DEFAULT_POLICY = {
 
 def load_policy(name_or_path: str = "standard") -> dict[str, Any]:
     """Load a policy profile by name or file path."""
-    path = Path(name_or_path)
+    # Shipped profile names first. A container action's working directory is
+    # the PR checkout, so a file there named `standard` must not replace the
+    # built-in policy that judges the PR.
+    path = _PROFILES_DIR / f"{name_or_path}.yaml"
     if not path.exists():
-        path = _PROFILES_DIR / f"{name_or_path}.yaml"
+        path = Path(name_or_path)
     if not path.exists():
         raise FileNotFoundError(f"Decision policy not found: {name_or_path}")
     with open(path, "r", encoding="utf-8") as f:
