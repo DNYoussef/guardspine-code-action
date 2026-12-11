@@ -163,6 +163,32 @@ def test_a_single_pass_prompt_hash_recomputes_from_diff_governance_and_marker(mo
         assert digest == review["prompt_hash"]
 
 
+def test_the_bundle_records_why_a_merge_was_gated():
+    """The card is overwritten by the next run; the evidence bundle is what an
+    auditor reads later, so it must say why a run was gated."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from src.bundle_generator import BundleGenerator
+
+    pr = SimpleNamespace(number=1, title="t", created_at=datetime.now(timezone.utc),
+                         user=SimpleNamespace(login="u"),
+                         base=SimpleNamespace(ref="main"), head=SimpleNamespace(ref="f"))
+    for reason in (
+        "The repository config .guardspine/config.yml could not be read at the base commit x.",
+        "AI review saw only the first 15000 of 16000 characters of the diff.",
+    ):
+        bundle = BundleGenerator().create_bundle(
+            pr=pr, analysis={"files_changed": 1},
+            risk_result={"risk_tier": "L2", "risk_drivers": [], "findings": [],
+                         "rationale": "r", "decision": "merge-with-conditions",
+                         "requires_approval": True, "review_gate_reason": reason},
+            repository="o/r", commit_sha="abc1234567890",
+        )
+        assert bundle["summary"]["review_gate_reason"] == reason
+        assert json.dumps(reason) in json.dumps(bundle)
+
+
 def test_the_comment_says_what_the_models_did_not_see():
     """All models answered, so "2 of 2 models reviewed" alone would read as
     full coverage. The note must name the truncation."""

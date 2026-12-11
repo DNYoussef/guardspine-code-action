@@ -295,6 +295,10 @@ class BundleGenerator:
                     risk_result.get("risk_tier", "L2") in ("L3", "L4"),
                 ),
                 "decision": risk_result.get("decision", "merge"),
+                # Why a merge was gated (config unread, diff truncated, tier);
+                # present only on gated runs, so other bundles are unchanged.
+                **({"review_gate_reason": risk_result["review_gate_reason"]}
+                   if risk_result.get("review_gate_reason") else {}),
             },
             "sanitization": sanitization,
             "analysis_snapshot": {
