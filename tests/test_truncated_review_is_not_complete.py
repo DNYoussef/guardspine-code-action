@@ -15,7 +15,9 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,6 +30,7 @@ sys.path.insert(0, str(ROOT / "tests" / "stubs"))
 
 import entrypoint  # noqa: E402
 from src.analyzer import AI_REVIEW_EMPTY_RUBRIC_SCORES, DiffAnalyzer  # noqa: E402
+from src.bundle_generator import BundleGenerator  # noqa: E402
 
 
 def _verdict(verdict="approve", confidence=0.95):
@@ -208,6 +211,11 @@ def test_the_comment_says_what_the_models_did_not_see():
 class _PR:
     number = 1
     title = "t"
+    # What BundleGenerator reads from a pull request.
+    created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    user = SimpleNamespace(login="u")
+    base = SimpleNamespace(ref="main")
+    head = SimpleNamespace(ref="f")
 
     def get_issue_comments(self):
         return []
@@ -229,7 +237,7 @@ class _GH:
         return _Repo()
 
 
-def _run_main(tmp_path, monkeypatch, diff_text: str, base_sha=None):
+def _run_main(tmp_path, monkeypatch, diff_text: str, base_sha=None, env=None, bundles=None):
     import os
 
     for key in list(os.environ):
@@ -259,8 +267,14 @@ def _run_main(tmp_path, monkeypatch, diff_text: str, base_sha=None):
         "INPUT_AI_REVIEW": "true",  # opt-in since v2.8.0 (631cf30)
         "INPUT_AUTO_MERGE": "true", "INPUT_POST_COMMENT": "false",
         "INPUT_GENERATE_BUNDLE": "false", "INPUT_FAIL_ON_DASHBOARD_SYNC_ERROR": "false",
+        **(env or {}),
     }.items():
         monkeypatch.setenv(key, value)
+    if bundles is not None:
+        real_create = BundleGenerator.create_bundle
+        monkeypatch.setattr(BundleGenerator, "create_bundle",
+                            lambda self, *a, **k: bundles.append(real_create(self, *a, **k))
+                            or bundles[-1])
 
     merges = []
     monkeypatch.setattr(entrypoint, "Github", _GH)
@@ -291,6 +305,27 @@ def test_end_to_end_an_unreadable_repository_config_is_not_a_clean_merge(tmp_pat
     assert decision != "merge", "an unread repository config still gave a clean merge"
     assert merges == [], "auto_merge ran although the repository config was not read"
     assert ".guardspine/config.yml" in capsys.readouterr().out
+
+
+def test_end_to_end_the_bundle_records_a_tier_gate(tmp_path, monkeypatch):
+    bundles = []
+    decision, merges = _run_main(tmp_path, monkeypatch, _diff(100), bundles=bundles,
+                                 env={"INPUT_RISK_THRESHOLD": "L0", "INPUT_GENERATE_BUNDLE": "true"})
+
+    assert decision != "merge" and merges == []
+    assert len(bundles) == 1
+    assert "exceeds threshold L0" in bundles[0]["summary"]["review_gate_reason"]
+
+
+def test_end_to_end_an_ungated_bundle_has_no_gate_key(tmp_path, monkeypatch):
+    """Ungated bundles are unchanged: the key is absent, not null."""
+    bundles = []
+    decision, _ = _run_main(tmp_path, monkeypatch, _diff(100), bundles=bundles,
+                            env={"INPUT_GENERATE_BUNDLE": "true"})
+
+    assert decision == "merge"
+    assert len(bundles) == 1
+    assert "review_gate_reason" not in bundles[0]["summary"]
 
 
 def test_end_to_end_control_a_short_diff_still_auto_merges(tmp_path, monkeypatch):
