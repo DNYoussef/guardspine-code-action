@@ -214,8 +214,10 @@ _LINE_BREAK = re.compile(r"\r\n|[\r\n]")
 # admits numeric characters (superscripts, Roman numerals), so _md_text
 # additionally requires isalpha() of every character but ' and -.
 _PLAIN_WORD = re.compile(r"[(\"']*([^\W\d_]+(?:['-][^\W\d_]+)*)[)\"'.,;:!?]*")
-# 7 or more letters a-f anywhere in a word could be a commit SHA.
-_HEX_RUN = re.compile(r"[a-f]{7,}", re.IGNORECASE)
+# 7 or more letters a-f could be a commit SHA, unless the run touches another
+# ASCII letter ("feedback"). Explicit ASCII classes, not IGNORECASE: case
+# folding would let the Kelvin sign and the long s count as k and s.
+_HEX_RUN = re.compile(r"(?<![A-Za-z])[a-fA-F]{7,}(?![A-Za-z])")
 
 
 def _md_code(text: Any) -> str:

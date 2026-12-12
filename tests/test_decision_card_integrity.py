@@ -306,6 +306,12 @@ def test_only_plain_words_stay_text():
         "BUG\u00b2": "`BUG\u00b2`",  # superscript two: numeric, not a letter
         "BUG\u2167": "`BUG\u2167`",  # Roman numeral eight: numeric, not a letter
         "\u00f6deadbeef": "`\u00f6deadbeef`",  # a hex run after a non-ASCII letter
+        "\u212adeadbeef": "`\u212adeadbeef`",  # Kelvin sign: not an ASCII letter
+        "feedback": "feedback",  # a hex run inside a longer ASCII word is no SHA
+        "Feedback, effaceable": "Feedback\\, effaceable",
+        "deadbeef": "`deadbeef`",
+        "fix-deadbeef": "`fix-deadbeef`",
+        "defaced": "`defaced`",  # all seven letters a-f: could be a SHA
         "Gr\u00fc\u00dfe": "Gr\u00fc\u00dfe",  # ordinary non-ASCII letters stay text
         "decade-old facade": "decade\\-old facade",
         "Rename my_var in src/app.py, then retry.":
