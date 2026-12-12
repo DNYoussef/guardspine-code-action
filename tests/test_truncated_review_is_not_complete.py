@@ -160,6 +160,7 @@ def _run_main(tmp_path, monkeypatch, diff_text: str):
         "GITHUB_REPOSITORY": "stub/repo", "GITHUB_SHA": "0" * 40,
         "GITHUB_OUTPUT": str(out), "STUB_DIFF_PATH": str(diff),
         "INPUT_GITHUB_TOKEN": "stub-token", "INPUT_OPENROUTER_API_KEY": "test-key",
+        "INPUT_AI_REVIEW": "true",  # opt-in since v2.8.0 (631cf30)
         "INPUT_AUTO_MERGE": "true", "INPUT_POST_COMMENT": "false",
         "INPUT_GENERATE_BUNDLE": "false", "INPUT_FAIL_ON_DASHBOARD_SYNC_ERROR": "false",
     }.items():
