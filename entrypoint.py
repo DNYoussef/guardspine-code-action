@@ -490,6 +490,9 @@ def main():
     # record does not exist, so the run must not exit green (see final gate).
     fail_on_dashboard_sync_error = parse_bool(get_env("INPUT_FAIL_ON_DASHBOARD_SYNC_ERROR", "true"))
     dashboard_sync_failed = False
+    # The approval record names the bundle; it is posted only once the
+    # dashboard holds that bundle.
+    bundle_imported = False
 
     # Optional AI API keys
     openai_key = get_env("INPUT_OPENAI_API_KEY") or get_env("OPENAI_API_KEY")
@@ -1007,6 +1010,7 @@ def main():
                 dashboard_sync_failed = True
                 print("::warning::Bundle saved locally but dashboard sync failed")
             else:
+                bundle_imported = True
                 print(f"Bundle synced to GuardSpine dashboard")
         elif guardspine_api_url or guardspine_api_key:
             # Exactly one of url/key set: sync was intended but cannot happen.
@@ -1063,7 +1067,7 @@ def main():
         print("::endgroup::")
 
     # Sync approval record to GuardSpine backend (triggers Slack + escalation)
-    if guardspine_api_url and guardspine_api_key and generate_bundle and bundle_path:
+    if bundle_imported:
         approval_payload = {
             "repository": github_repository,
             "pr_number": pr_number,
