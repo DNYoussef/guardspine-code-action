@@ -61,8 +61,10 @@ class TestActionSupplyChainRegressions(unittest.TestCase):
     # main builds the checked-out Dockerfile (test above). The pattern below is
     # the release-line rule, kept only to refuse mutable references.
     # Never a mutable tag (:latest, :v2, :main) or a bare image name, which
-    # can change under a user who pinned the action itself.
-    PINNED_IMAGE = re.compile(r"Dockerfile|docker://[^\s@]+@sha256:[0-9a-f]{64}")
+    # can change under a user who pinned the action itself, nor an image from
+    # another repository.
+    PINNED_IMAGE = re.compile(
+        r"Dockerfile|docker://ghcr\.io/dnyoussef/guardspine-code-action(?::[\w.-]+)?@sha256:[0-9a-f]{64}")
 
     @classmethod
     def image_is_pinned(cls, image) -> bool:
@@ -78,7 +80,9 @@ class TestActionSupplyChainRegressions(unittest.TestCase):
         name = "ghcr.io/dnyoussef/guardspine-code-action"
         for image in (f"docker://{name}:latest", f"docker://{name}:v2",
                       f"docker://{name}:main", f"docker://{name}", "docker://alpine",
-                      "alpine", f"docker://{name}@sha256:abc123", f"docker://{name}:sha256"):
+                      "alpine", f"docker://{name}@sha256:abc123", f"docker://{name}:sha256",
+                      f"docker://ghcr.io/someone-else/guardspine-code-action@sha256:{'0' * 64}",
+                      f"docker://ghcr.io/dnyoussef/guardspine-code-actlon@sha256:{'0' * 64}"):
             self.assertFalse(self.image_is_pinned(image), image)
         for image in ("Dockerfile", f"docker://{name}@sha256:{'0' * 64}",
                       f"docker://{name}:2.8.0@sha256:{'a' * 64}"):
