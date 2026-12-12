@@ -34,6 +34,24 @@ from entrypoint import _map_findings, fetch_pr_diff, main, set_output
 from src.decision_engine import DecisionEngine, Finding as DecisionFinding
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """safe_load keeps the last of two equal keys, so `image: Dockerfile` after
+    a mutable image would pass. This loader refuses such a file. The same
+    loader is in test_workflow_pins.py."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = []
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue  # a << merge may be overridden by an explicit key
+            key = self.construct_object(key_node, deep=deep)
+            if key in keys:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key!r}", key_node.start_mark)
+            keys.append(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 class TestActionSupplyChainRegressions(unittest.TestCase):
     def test_action_uses_checked_out_dockerfile_not_mutable_main_image(self):
         action_yml = (ROOT / "action.yml").read_text(encoding="utf-8")
@@ -50,6 +68,12 @@ class TestActionSupplyChainRegressions(unittest.TestCase):
     def image_is_pinned(cls, image) -> bool:
         return isinstance(image, str) and cls.PINNED_IMAGE.fullmatch(image) is not None
 
+    def test_action_yml_parses_without_duplicate_keys_and_runs_the_dockerfile(self):
+        # The pick's strict loader, held to main's rule (image is the Dockerfile).
+        runs = yaml.load((ROOT / "action.yml").read_text(encoding="utf-8"), Loader=_StrictLoader)["runs"]
+        self.assertEqual(runs["using"], "docker")
+        self.assertEqual(runs["image"], "Dockerfile")
+
     def test_mutable_image_references_are_rejected(self):
         name = "ghcr.io/dnyoussef/guardspine-code-action"
         for image in (f"docker://{name}:latest", f"docker://{name}:v2",
@@ -59,6 +83,13 @@ class TestActionSupplyChainRegressions(unittest.TestCase):
         for image in ("Dockerfile", f"docker://{name}@sha256:{'0' * 64}",
                       f"docker://{name}:2.8.0@sha256:{'a' * 64}"):
             self.assertTrue(self.image_is_pinned(image), image)
+
+    def test_a_duplicate_image_key_is_refused(self):
+        mutable = "docker://ghcr.io/dnyoussef/guardspine-code-action:main"
+        for first, second in ((mutable, "Dockerfile"), ("Dockerfile", mutable)):
+            text = f"runs:\n  using: docker\n  image: {first}\n  image: {second}\n"
+            with self.assertRaisesRegex(yaml.constructor.ConstructorError, "duplicate key"):
+                yaml.load(text, Loader=_StrictLoader)
 
 
 class TestRubricSchemaCompatibility(unittest.TestCase):
