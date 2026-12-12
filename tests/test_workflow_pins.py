@@ -25,13 +25,17 @@ PINNED = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 
 class _StrictLoader(yaml.SafeLoader):
     """safe_load keeps the last of two equal keys, so a second `uses:` or
-    `image:` would hide the first. This loader refuses such a file."""
+    `image:` would hide the first. This loader refuses such a file, and any
+    merge key. The same loader is in test_critical_regressions.py."""
 
     def construct_mapping(self, node, deep=False):
         keys = []
         for key_node, _ in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
-                continue  # a << merge may be overridden by an explicit key
+                # A merge source is flattened without this check, so its own
+                # duplicates would pass; these files need no merge keys.
+                raise yaml.constructor.ConstructorError(
+                    None, None, "merge keys (<<) are not allowed in these files", key_node.start_mark)
             key = self.construct_object(key_node, deep=deep)
             if key in keys:
                 raise yaml.constructor.ConstructorError(
@@ -45,6 +49,9 @@ def _load(text: str):
 
 
 def _triggers(workflow: dict) -> set:
+    if "on" in workflow and True in workflow:
+        # A quoted 'on' and a bare on are two keys here and one to GitHub.
+        raise ValueError("a workflow has both a quoted 'on' and a bare on: key")
     on = workflow.get("on", workflow.get(True))  # YAML 1.1 reads a bare on: as True
     if isinstance(on, str):
         return {on}
@@ -107,7 +114,7 @@ def _ref_violations(uses: str, is_workflow: bool, where: str, root: Path, seen: 
     if is_workflow:
         return [(kind, f"{where}: {detail}") for kind, detail in _jobs_violations(doc, root, seen)]
     runs = doc.get("runs") or {}
-    steps = runs.get("steps") or [] if runs.get("using") == "composite" else []
+    steps = runs.get("steps") or []  # whatever `using` says: only a composite has steps
     found = []
     for step in steps:
         if step.get("uses"):
@@ -115,14 +122,14 @@ def _ref_violations(uses: str, is_workflow: bool, where: str, root: Path, seen: 
     return found
 
 
-def _repo_violations() -> tuple:
-    """(workflow files read, (kind, detail) breaches) for this repository."""
+def _repo_violations(folder: Path = WORKFLOWS, root: Path = ROOT) -> tuple:
+    """(workflow files read, (kind, detail) breaches) for a workflow folder."""
     read, found = 0, []
-    for path in sorted(WORKFLOWS.glob("*.y*ml")):
+    for path in sorted(folder.glob("*.y*ml")):
         workflow = _load(path.read_text(encoding="utf-8"))
         if isinstance(workflow, dict):
             read += 1
-            found += [(kind, f"{path.name}: {detail}") for kind, detail in _violations(workflow, ROOT)]
+            found += [(kind, f"{path.name}: {detail}") for kind, detail in _violations(workflow, root)]
     return read, found
 
 
@@ -185,6 +192,9 @@ def test_local_actions_are_read_and_held_to_the_pin_rule(tmp_path):
     assert _kinds(step("./act/outer"), tmp_path) == ["unpinned"]  # nested
     _write(tmp_path, "act/loop/action.yml", composite.format("./act/loop"))
     assert _violations(step("./act/loop"), tmp_path) == []  # a cycle ends
+    _write(tmp_path, "act/caps/action.yml",
+           "runs:\n  using: Composite\n  steps:\n      - uses: someone/action@main\n")
+    assert _kinds(step("./act/caps"), tmp_path) == ["unpinned"]  # any spelling of using
     _write(tmp_path, "act/node/action.yml", "runs:\n  using: node20\n  main: index.js\n")
     assert _violations(step("./act/node"), tmp_path) == []
     assert _kinds(step("./no/such/action"), tmp_path) == ["unpinned"]
@@ -211,6 +221,29 @@ def test_a_bare_on_key_is_read_as_the_loader_reads_it(on, tmp_path):
 def test_a_duplicate_key_is_refused(first, second):
     with pytest.raises(yaml.constructor.ConstructorError, match="duplicate key"):
         _load(f"jobs:\n  j:\n    steps:\n      - uses: {first}\n        uses: {second}\n")
+
+
+def test_a_merge_key_is_refused_and_a_plain_alias_still_loads():
+    with pytest.raises(yaml.constructor.ConstructorError, match="merge keys"):
+        _load(f"jobs:\n  j:\n    steps:\n      - <<: {{uses: o/a@main, uses: o/a@{SHA}}}\n")
+    aliased = _load(f"x: &u o/a@{SHA}\njobs:\n  j:\n    steps:\n      - uses: *u\n")
+    assert aliased["jobs"]["j"]["steps"][0]["uses"] == f"o/a@{SHA}"
+
+
+def test_a_quoted_and_a_bare_on_key_together_are_refused(tmp_path):
+    workflow = _load("'on': push\non: pull_request_target\npermissions: {contents: write}\n"
+                     "jobs:\n  j:\n    steps:\n      - uses: someone/action@main\n")
+    with pytest.raises(ValueError, match="quoted 'on' and a bare on"):
+        _violations(workflow, tmp_path)
+
+
+def test_the_repository_scan_reports_a_planted_workflow(tmp_path):
+    _write(tmp_path, ".github/workflows/planted.yml",
+           "on: pull_request_target\npermissions: {contents: write}\n"
+           "jobs:\n  j:\n    steps:\n      - uses: o/a@main\n")
+    read, found = _repo_violations(tmp_path / ".github" / "workflows", tmp_path)
+    assert read == 1
+    assert sorted(kind for kind, _ in found) == ["contents", "unpinned"]
 
 
 def test_every_workflow_file_is_read():
