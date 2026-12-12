@@ -36,14 +36,17 @@ from src.decision_engine import DecisionEngine, Finding as DecisionFinding
 
 class _StrictLoader(yaml.SafeLoader):
     """safe_load keeps the last of two equal keys, so `image: Dockerfile` after
-    a mutable image would pass. This loader refuses such a file. The same
-    loader is in test_workflow_pins.py."""
+    a mutable image would pass. This loader refuses such a file, and any merge
+    key. The same loader is in test_workflow_pins.py."""
 
     def construct_mapping(self, node, deep=False):
         keys = []
         for key_node, _ in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
-                continue  # a << merge may be overridden by an explicit key
+                # A merge source is flattened without this check, so its own
+                # duplicates would pass; these files need no merge keys.
+                raise yaml.constructor.ConstructorError(
+                    None, None, "merge keys (<<) are not allowed in these files", key_node.start_mark)
             key = self.construct_object(key_node, deep=deep)
             if key in keys:
                 raise yaml.constructor.ConstructorError(
@@ -94,6 +97,15 @@ class TestActionSupplyChainRegressions(unittest.TestCase):
             text = f"runs:\n  using: docker\n  image: {first}\n  image: {second}\n"
             with self.assertRaisesRegex(yaml.constructor.ConstructorError, "duplicate key"):
                 yaml.load(text, Loader=_StrictLoader)
+
+    def test_a_merge_key_is_refused_and_a_plain_alias_still_loads(self):
+        merged = ("runs:\n  using: docker\n  <<: {image: docker://ghcr.io/dnyoussef/"
+                  "guardspine-code-action:main, image: Dockerfile}\n")
+        with self.assertRaisesRegex(yaml.constructor.ConstructorError, "merge keys"):
+            yaml.load(merged, Loader=_StrictLoader)
+        aliased = yaml.load("img: &i Dockerfile\nruns:\n  using: docker\n  image: *i\n",
+                            Loader=_StrictLoader)
+        self.assertEqual(aliased["runs"]["image"], "Dockerfile")
 
 
 class TestRubricSchemaCompatibility(unittest.TestCase):
