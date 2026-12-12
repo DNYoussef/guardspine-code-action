@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import yaml
 from guardspine_prompts import rubric_dir
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,26 @@ class TestActionSupplyChainRegressions(unittest.TestCase):
         action_yml = (ROOT / "action.yml").read_text(encoding="utf-8")
         self.assertIn("image: 'Dockerfile'", action_yml)
         self.assertNotIn("ghcr.io/dnyoussef/codeguard-action:main", action_yml)
+
+    # main builds the checked-out Dockerfile (test above). The pattern below is
+    # the release-line rule, kept only to refuse mutable references.
+    # Never a mutable tag (:latest, :v2, :main) or a bare image name, which
+    # can change under a user who pinned the action itself.
+    PINNED_IMAGE = re.compile(r"Dockerfile|docker://[^\s@]+@sha256:[0-9a-f]{64}")
+
+    @classmethod
+    def image_is_pinned(cls, image) -> bool:
+        return isinstance(image, str) and cls.PINNED_IMAGE.fullmatch(image) is not None
+
+    def test_mutable_image_references_are_rejected(self):
+        name = "ghcr.io/dnyoussef/guardspine-code-action"
+        for image in (f"docker://{name}:latest", f"docker://{name}:v2",
+                      f"docker://{name}:main", f"docker://{name}", "docker://alpine",
+                      "alpine", f"docker://{name}@sha256:abc123", f"docker://{name}:sha256"):
+            self.assertFalse(self.image_is_pinned(image), image)
+        for image in ("Dockerfile", f"docker://{name}@sha256:{'0' * 64}",
+                      f"docker://{name}:2.8.0@sha256:{'a' * 64}"):
+            self.assertTrue(self.image_is_pinned(image), image)
 
 
 class TestRubricSchemaCompatibility(unittest.TestCase):
