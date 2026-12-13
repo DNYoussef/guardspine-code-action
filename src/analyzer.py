@@ -730,7 +730,10 @@ class DiffAnalyzer:
         try:
             patch = PatchSet(diff_content)
         except Exception as e:
-            return self._attach_skipped(self._fallback_analysis(diff_content))
+            # No tier without a parsed diff: count review as wanted whenever it
+            # is switched on, so a skipped model is never hidden.
+            return self._attach_skipped(self._fallback_analysis(diff_content),
+                                        review_wanted=self.ai_review_enabled)
 
         files = []
         total_added = 0
@@ -936,8 +939,12 @@ class DiffAnalyzer:
             result.models_used = 0
             result.review_coverage = self._review_coverage([], wanted)
             # After the coverage above, so the skipped count is added to it
-            # rather than overwritten by it.
-            self._attach_skipped(result)
+            # rather than overwritten by it. `wanted` cannot tell the two
+            # zero cases apart (it is 0 whenever no provider is usable), so
+            # ask the switch and the effective tier (override included).
+            self._attach_skipped(
+                result, review_wanted=self.ai_review_enabled and models_needed > 0,
+            )
             result.consensus_risk = ""
             result.agreement_score = 0.0
 
@@ -1289,8 +1296,16 @@ Respond only through the required structured verdict schema:
         avg_conf = sum(r.get("confidence", 0) for r in valid) / len(valid)
         return avg_conf >= 0.85
 
-    def _attach_skipped(self, result):
-        """Record configured-but-skipped models on a result that ran no AI review."""
+    def _attach_skipped(self, result, review_wanted: bool):
+        """Record configured-but-skipped models on a result that ran no AI review.
+
+        Coverage is marked incomplete only when review was wanted. The caller
+        decides: AI review switched on and an effective tier (after any
+        override) that asks for reviewers; or, when the diff could not be
+        parsed and no tier is known, AI review switched on. With review off,
+        or an effective L0, nothing was missed, so the skipped models are
+        recorded but coverage stays as computed.
+        """
         if self.models_skipped:
             mmr = dict(result.multi_model_review or {})
             mmr["models_skipped"] = list(self.models_skipped)
@@ -1298,7 +1313,8 @@ Respond only through the required structured verdict schema:
             coverage = {"attempted": 0, "succeeded": 0, "failed": 0, "failures": []}
             coverage.update(result.review_coverage or {})
             coverage["skipped"] = len(self.models_skipped)
-            coverage["complete"] = False
+            if review_wanted:
+                coverage["complete"] = False
             result.review_coverage = coverage
         return result
 

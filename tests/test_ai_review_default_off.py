@@ -52,3 +52,64 @@ def test_enabled_without_providers_still_says_no_providers():
 
     result = DiffAnalyzer(ai_review=True).analyze(_BILLING_DIFF)
     assert result.multi_model_review["reason"] == "No AI providers configured"
+
+
+# A docs-only change: rules only (L0), no review wanted.
+_DOCS_DIFF = (
+    "diff --git a/docs/notes.md b/docs/notes.md\n"
+    "index 1111111..2222222 100644\n"
+    "--- a/docs/notes.md\n"
+    "+++ b/docs/notes.md\n"
+    "@@ -1 +1 @@\n"
+    "-old\n"
+    "+new\n"
+)
+_CONCENTRATE_MODEL = "concentrate/deepinfra/mimo-v2.6-pro"
+
+
+def _skipped_run(diff, ai_review, tier_override=None):
+    from src.analyzer import DiffAnalyzer
+    from src.pr_commenter import PRCommenter
+
+    result = DiffAnalyzer(model_1=_CONCENTRATE_MODEL, concentrate_key=None,
+                          ai_review=ai_review).analyze(diff, tier_override=tier_override)
+    cov = result.review_coverage
+    return cov, PRCommenter._coverage_note(cov), result.multi_model_review
+
+
+def test_review_off_with_a_keyless_concentrate_model_is_not_incomplete():
+    cov, note, mmr = _skipped_run(_BILLING_DIFF, ai_review=False)
+    assert mmr["tier"] != "L0"
+    assert cov["complete"] is True
+    assert cov["skipped"] == 1 and mmr["models_skipped"]
+    assert note == ""
+
+
+def test_l0_change_with_a_keyless_concentrate_model_is_not_incomplete():
+    cov, note, mmr = _skipped_run(_DOCS_DIFF, ai_review=True)
+    assert mmr["tier"] == "L0"
+    assert cov["complete"] is True
+    assert cov["skipped"] == 1 and mmr["models_skipped"]
+    assert note == ""
+
+
+def test_wanted_review_with_no_key_is_incomplete_and_says_so():
+    cov, note, mmr = _skipped_run(_BILLING_DIFF, ai_review=True)
+    assert mmr["tier"] != "L0"
+    assert cov["complete"] is False
+    assert cov["skipped"] == 1
+    assert note.startswith("**Model review coverage incomplete:**")
+    assert "1 configured model(s) skipped (no provider key in this run)" in note
+
+
+def test_an_override_into_a_reviewed_tier_wants_review():
+    cov, note, mmr = _skipped_run(_DOCS_DIFF, ai_review=True, tier_override="L4")
+    assert cov["complete"] is False
+    assert "1 configured model(s) skipped (no provider key in this run)" in note
+
+
+def test_an_override_down_to_l0_does_not_want_review():
+    cov, note, mmr = _skipped_run(_BILLING_DIFF, ai_review=True, tier_override="L0")
+    assert cov["complete"] is True
+    assert cov["skipped"] == 1
+    assert note == ""

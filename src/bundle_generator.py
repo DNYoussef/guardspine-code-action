@@ -212,8 +212,8 @@ class BundleGenerator:
                 "sanitization": sanitization,
                 "reviews_sealed": reviews_sealed,
                 # Every Concentrate attempt in every deliberation round, failures
-                # included. Present only when Concentrate ran, so legacy bundles
-                # keep their exact v2.7.4 event shape.
+                # included. Present only when Concentrate ran, so bundles from
+                # other providers carry no Concentrate-specific fields.
                 **({"concentrate_attempts_sealed": list(mmr["concentrate_attempts"])}
                    if mmr.get("concentrate_attempts") else {}),
             }
