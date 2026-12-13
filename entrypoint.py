@@ -162,13 +162,13 @@ def _init_sanitization_summary(
 
 
 def _mark_failed_open(summary: dict[str, Any] | None, stage: str) -> None:
-    """Record that a stage's text went out unredacted (fail_closed off).
+    """Record that a stage failed open (fail_closed off): its output may be unredacted.
 
     Sticky: a later stage that does redact cannot hide it.
     """
     print(
         f"::warning::PII-Shield redaction failed open for {stage}: "
-        "the engine errored and this text was not redacted"
+        "output may contain unredacted content"
     )
     if summary is None:
         return
@@ -984,7 +984,7 @@ def main():
                 _mark_failed_open(sanitization_summary, "evidence_bundle")
 
         # The block above was copied before the bundle stage ran; if that
-        # stage failed open the bundle is still the raw dict, so restamp it.
+        # stage failed open, restamp the bundle so it says so.
         # SARIF runs after the bundle is saved, so a SARIF failure is in the
         # log only.
         if sanitization_summary and sanitization_summary["status"] == "failed_open":
