@@ -161,6 +161,23 @@ def _init_sanitization_summary(
     }
 
 
+def _mark_failed_open(summary: dict[str, Any] | None, stage: str) -> None:
+    """Record that a stage's text went out unredacted (fail_closed off).
+
+    Sticky: a later stage that does redact cannot hide it.
+    """
+    print(
+        f"::warning::PII-Shield redaction failed open for {stage}: "
+        "the engine errored and this text was not redacted"
+    )
+    if summary is None:
+        return
+    if stage not in summary["applied_to"]:
+        summary["applied_to"].append(stage)
+    summary["method"] = "none"
+    summary["status"] = "failed_open"
+
+
 def _record_sanitization_stage(
     summary: dict[str, Any] | None,
     stage: str,
@@ -178,14 +195,7 @@ def _record_sanitization_stage(
         result.redactions_by_type,
     )
     if result.provider == "passthrough":
-        # Engine failed with fail_closed off: this stage's text went
-        # through unredacted. Sticky, so a later stage cannot hide it.
-        summary["method"] = "none"
-        summary["status"] = "failed_open"
-        print(
-            f"::warning::PII-Shield redaction failed open for {stage}: "
-            "the engine errored and the text was not redacted"
-        )
+        _mark_failed_open(summary, stage)
     elif summary["status"] == "failed_open":
         pass
     elif result.changed:
@@ -667,7 +677,7 @@ def main():
                     f"::notice::PII-Shield redacted {pii_shield_result.redaction_count} "
                     f"match(es) for AI review input"
                 )
-            else:
+            elif pii_shield_result.provider != "passthrough":
                 print("::notice::PII-Shield enabled; no redactable content detected")
         except PIIShieldError as exc:
             print(f"::error::PII-Shield failed in fail-closed mode: {exc}")
@@ -870,6 +880,7 @@ def main():
                 print(f"::warning::PII-Shield error in comment sanitization: {exc}")
                 if pii_shield_fail_closed:
                     sys.exit(1)
+                _mark_failed_open(sanitization_summary, "pr_comment")
         if not ai_review:
             comment_body += (
                 "\n\n> AI review is off (`ai_review: false`), so this card reflects "
@@ -970,6 +981,16 @@ def main():
                 print(f"::warning::PII-Shield error in bundle sanitization: {exc}")
                 if pii_shield_fail_closed:
                     sys.exit(1)
+                _mark_failed_open(sanitization_summary, "evidence_bundle")
+
+        # The block above was copied before the bundle stage ran; if that
+        # stage failed open the bundle is still the raw dict, so restamp it.
+        # SARIF runs after the bundle is saved, so a SARIF failure is in the
+        # log only.
+        if sanitization_summary and sanitization_summary["status"] == "failed_open":
+            bundle["sanitization"] = dict(sanitization_summary)
+            if isinstance(bundle.get("analysis_snapshot"), dict):
+                bundle["analysis_snapshot"]["sanitization"] = dict(sanitization_summary)
 
         # The bundle was mutated after create_bundle stamped it (sanitization +
         # optional PII redaction above); re-seal so bundle_hash matches the FINAL
@@ -1059,6 +1080,7 @@ def main():
                 print(f"::warning::PII-Shield error in SARIF sanitization: {exc}")
                 if pii_shield_fail_closed:
                     sys.exit(1)
+                _mark_failed_open(sanitization_summary, "sarif")
         sarif_path = Path(get_env("GITHUB_WORKSPACE", ".")) / "guardspine-results.sarif"
 
         with open(sarif_path, "w", encoding="utf-8", newline="\n") as f:
