@@ -732,8 +732,19 @@ class DiffAnalyzer:
         except Exception as e:
             # No tier without a parsed diff: count review as wanted whenever it
             # is switched on, so a skipped model is never hidden.
-            return self._attach_skipped(self._fallback_analysis(diff_content),
-                                        review_wanted=self.ai_review_enabled)
+            result = self._fallback_analysis(diff_content)
+            if self.ai_review_enabled:
+                # Review was wanted and none ran. No tier is known, so no
+                # requested count is claimed: coverage carries none.
+                result.multi_model_review = {
+                    "reviews": [], "models_used": 0, "models_failed": 0,
+                    "models_attempted": 0, "reason": "diff could not be parsed",
+                }
+                result.review_coverage = {
+                    "attempted": 0, "succeeded": 0, "failed": 0,
+                    "complete": False, "failures": [],
+                }
+            return self._attach_skipped(result, review_wanted=self.ai_review_enabled)
 
         files = []
         total_added = 0

@@ -1,6 +1,6 @@
-"""For a parsed diff, coverage is complete only when every review the run
-wanted actually ran. (An unparseable diff takes _fallback_analysis and keeps
-the default coverage record; that path is not covered here.)
+"""Coverage is complete only when every review the run
+wanted actually ran. An unparseable diff has no tier: with review on it is
+incomplete with no requested count, with review off it is complete.
 
 Driven through analyze(), not the coverage helper: the helper was already
 right, and the no-provider branch still reported requested 0, complete True
@@ -92,3 +92,26 @@ def test_control_a_successful_review_is_complete():
     assert cov["requested"] >= 1 and cov["succeeded"] == cov["requested"]
     assert cov["complete"] is True
     assert note == "" and not finding
+
+
+# The hunk header promises five lines and delivers one: unidiff refuses it,
+# so analyze() takes _fallback_analysis and no tier is known.
+UNPARSEABLE = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,5 +1,5 @@\n+x\n"
+
+
+def test_an_unparseable_diff_with_review_on_is_not_complete_and_claims_no_count():
+    r = DiffAnalyzer(ai_review=True).analyze(UNPARSEABLE)
+    assert r.parse_error is True
+    cov = r.review_coverage
+    assert cov["complete"] is False and cov["attempted"] == 0
+    assert "requested" not in cov
+    assert r.multi_model_review["reason"] == "diff could not be parsed"
+    assert PRCommenter._coverage_note(cov) == (
+        "**Model review coverage incomplete:** no model review ran")
+
+
+def test_control_an_unparseable_diff_with_review_off_stays_complete():
+    r = DiffAnalyzer(ai_review=False).analyze(UNPARSEABLE)
+    assert r.parse_error is True
+    assert r.review_coverage["complete"] is True
+    assert PRCommenter._coverage_note(r.review_coverage) == ""

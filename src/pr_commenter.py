@@ -244,7 +244,13 @@ class PRCommenter:
     def _coverage_note(review_coverage: dict | None) -> str:
         if not review_coverage or review_coverage.get("complete", True):
             return ""
-        note = ("**Model review coverage incomplete:** "
+        if "requested" not in review_coverage and not review_coverage.get("attempted"):
+            # No requested count (analyze leaves it out only when the diff
+            # could not be parsed and no tier is known): there is no honest
+            # "of N", so say only that no review ran.
+            note = "**Model review coverage incomplete:** no model review ran"
+        else:
+            note = ("**Model review coverage incomplete:** "
                 f"{review_coverage.get('succeeded', 0)} of "
                 f"{review_coverage.get('requested', review_coverage.get('attempted', 0))} models reviewed")
         skipped = review_coverage.get("skipped")
