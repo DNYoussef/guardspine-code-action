@@ -246,7 +246,7 @@ class PRCommenter:
             return ""
         note = ("**Model review coverage incomplete:** "
                 f"{review_coverage.get('succeeded', 0)} of "
-                f"{review_coverage.get('attempted', 0)} models reviewed")
+                f"{review_coverage.get('requested', review_coverage.get('attempted', 0))} models reviewed")
         skipped = review_coverage.get("skipped")
         if skipped:
             note += f"; {skipped} configured model(s) skipped (no provider key in this run)"
