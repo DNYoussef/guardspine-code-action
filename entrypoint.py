@@ -177,7 +177,18 @@ def _record_sanitization_stage(
         summary.get("redactions_by_type", {}),
         result.redactions_by_type,
     )
-    if result.changed:
+    if result.provider == "passthrough":
+        # Engine failed with fail_closed off: this stage's text went
+        # through unredacted. Sticky, so a later stage cannot hide it.
+        summary["method"] = "none"
+        summary["status"] = "failed_open"
+        print(
+            f"::warning::PII-Shield redaction failed open for {stage}: "
+            "the engine errored and the text was not redacted"
+        )
+    elif summary["status"] == "failed_open":
+        pass
+    elif result.changed:
         summary["status"] = "sanitized"
     elif summary["status"] == "none" and result.redaction_count > 0:
         summary["status"] = "partial"
