@@ -20,6 +20,8 @@ You need ONE of these (pick whichever you already have):
   OPENROUTER_API_KEY    Recommended. One key, 100+ models. Get one at openrouter.ai
   ANTHROPIC_API_KEY     Direct Claude access. console.anthropic.com
   OPENAI_API_KEY        Direct GPT access. platform.openai.com
+  CONCENTRATE_API_KEY   Gateway with a host you pin per model. Needs v2.8.0+ and explicit
+                        model_1..3 = concentrate/<host>/<model>; see README "Option 5". concentrate.ai
 
 AI review is off by default, because it sends diff content to the model provider.
 To turn it on, add a key and set `ai_review: true` (the examples below do).
