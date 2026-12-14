@@ -9,8 +9,9 @@ class _Actor:
 
 
 class _Branch:
-    def __init__(self, ref: str):
+    def __init__(self, ref: str, sha: str):
         self.ref = ref
+        self.sha = sha
 
 
 class Comment:
@@ -31,14 +32,18 @@ class PullRequest:
         self.number = number
         self.diff_url = diff_url or os.environ.get("STUB_DIFF_URL", "")
         self.title = "Stub PR"
-        self.base = _Branch("main")
-        self.head = _Branch("feature")
+        self.base = _Branch("main", "0" * 40)
+        self.head = _Branch("feature", os.environ.get("GITHUB_SHA") or "0" * 40)
         self.user = _Actor("stub-user")
         self.created_at = datetime.now(timezone.utc)
         self._comments: list[Comment] = []
 
     def get_issue_comments(self):
         return self._comments
+
+    def get_reviews(self):
+        # No human reviews on a stub pull request.
+        return []
 
     def create_issue_comment(self, body: str):
         self._comments.append(Comment(body))

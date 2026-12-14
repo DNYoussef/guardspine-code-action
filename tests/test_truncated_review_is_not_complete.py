@@ -214,8 +214,8 @@ class _PR:
     # What BundleGenerator reads from a pull request.
     created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
     user = SimpleNamespace(login="u")
-    base = SimpleNamespace(ref="main")
-    head = SimpleNamespace(ref="f")
+    base = SimpleNamespace(ref="main", sha="1" * 40)
+    head = SimpleNamespace(ref="f", sha="0" * 40)
 
     def get_issue_comments(self):
         return []
