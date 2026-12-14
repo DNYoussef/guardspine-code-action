@@ -281,10 +281,13 @@ def _run_main(tmp_path, monkeypatch, diff_text: str, base_sha=None, env=None, bu
     monkeypatch.setattr(entrypoint, "_auto_merge", lambda *a, **k: merges.append(a) or True)
     monkeypatch.setattr(DiffAnalyzer, "_call_provider", _verdict("approve"))
 
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exited:
         entrypoint.main()
     lines = out.read_text(encoding="utf-8").splitlines()
-    decision = next((lines[i + 1] for i, l in enumerate(lines) if l.startswith("decision<<")), "")
+    outputs = {l.split("<<")[0]: lines[i + 1] for i, l in enumerate(lines) if "<<" in l}
+    # Read by the tests that must show the run completed, not merely stopped.
+    _run_main.exit_code, _run_main.outputs = exited.value.code, outputs
+    decision = outputs.get("decision", "")
     return decision, merges
 
 
@@ -293,6 +296,13 @@ def test_end_to_end_a_truncated_review_is_not_a_clean_merge_and_does_not_auto_me
 
     assert decision != "merge", "a review of the first 15,000 characters gave a clean merge"
     assert merges == [], "auto_merge merged a PR the models did not fully see"
+    # The run completed: both models answered "approve", and the truncation is
+    # what turned that into a conditional decision.
+    assert _run_main.exit_code == 0
+    assert decision == "merge-with-conditions"
+    assert _run_main.outputs["models_used"] == "2"
+    assert _run_main.outputs["consensus_risk"] == "comment"
+    assert _run_main.outputs["requires_approval"] == "true"
 
 
 def test_end_to_end_an_unreadable_repository_config_is_not_a_clean_merge(tmp_path, monkeypatch, capsys):
@@ -304,6 +314,11 @@ def test_end_to_end_an_unreadable_repository_config_is_not_a_clean_merge(tmp_pat
 
     assert decision != "merge", "an unread repository config still gave a clean merge"
     assert merges == [], "auto_merge ran although the repository config was not read"
+    # The run continued past the unread config to a full analysis.
+    assert _run_main.exit_code == 0
+    assert decision == "merge-with-conditions"
+    assert _run_main.outputs["models_used"] == "2"
+    assert _run_main.outputs["requires_approval"] == "true"
     assert ".guardspine/config.yml" in capsys.readouterr().out
 
 
