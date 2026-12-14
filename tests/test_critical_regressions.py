@@ -435,6 +435,12 @@ class TestDecisionPolicyResolutionRegression(unittest.TestCase):
                            capture_output=True)
             base_sha = subprocess.run([*git, "rev-parse", "HEAD"], cwd=str(workspace), check=True,
                                       capture_output=True, text=True).stdout.strip()
+            committed = policy_path.read_text(encoding="utf-8")
+            # The PR head edits the policy; that copy must not govern.
+            policy_path.write_text(
+                "name: pr-edit\nhard_block_rules: []\ncondition_rules: []\nmax_conditions: 99\n",
+                encoding="utf-8",
+            )
             event_path = workspace / "event.json"
             event_path.write_text(json.dumps({"pull_request": {
                 "number": 7, "base": {"sha": base_sha, "repo": {"full_name": "o/r"}}}}),
@@ -519,11 +525,13 @@ class TestDecisionPolicyResolutionRegression(unittest.TestCase):
 
             self.assertEqual(exit_ctx.exception.code, 0)
             called_policy = mock_engine.call_args[0][0]
-            # A PR run hands the engine the base commit's copy of the file.
+            # A PR run hands the engine the base commit's copy of the file,
+            # not the checkout's, which the PR changed after the base.
+            self.assertNotEqual(Path(called_policy), policy_path)
             self.assertEqual(
                 Path(called_policy).read_text(encoding="utf-8"),
-                policy_path.read_text(encoding="utf-8"),
-                "Decision policy must resolve relative to workspace",
+                committed,
+                "Decision policy must be the base commit's copy",
             )
 
 
