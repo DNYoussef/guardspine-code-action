@@ -334,20 +334,46 @@ def test_review_run_without_a_base_ref_stops_before_any_policy_is_read():
                      env_extra=REVIEW_RUN) == {}
 
 
+def _base_commit(workspace: Path) -> str:
+    """Make workspace a git repository with one commit; return its SHA."""
+    import subprocess
+
+    git = ["git", "-c", f"safe.directory={workspace}", "-c", "user.email=t@example.test",
+           "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q"], cwd=str(workspace), check=True, capture_output=True)
+    (workspace / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run([*git, "add", "README.md"], cwd=str(workspace), check=True, capture_output=True)
+    subprocess.run([*git, "commit", "-qm", "base"], cwd=str(workspace), check=True,
+                   capture_output=True)
+    return subprocess.run([*git, "rev-parse", "HEAD"], cwd=str(workspace), check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _with_base(event: dict, sha: str, repo: str = "stub/repo") -> dict:
+    """The event with a usable base commit, as GitHub writes it."""
+    event = copy.deepcopy(event)
+    base = event.setdefault("pull_request", {}).setdefault("base", {})
+    base.update({"sha": sha, "repo": {"full_name": repo}})
+    return event
+
+
 def test_real_resolver_refuses_a_pr_supplied_rubric_on_a_review_run():
     """No mock of the resolver: the PR's own file must not become the policy."""
-    StubAnalyzer, StubClassifier, _packet, _raw = _make_stubs()
     with tempfile.TemporaryDirectory() as tmp:
         workspace = Path(tmp)
+        # A real base commit that does not hold the rubric; the PR head adds it.
+        base_sha = _base_commit(workspace)
         (workspace / "weak-policy.yaml").write_text("rules: []\n", encoding="utf-8")
         event_path = workspace / "event.json"
-        event_path.write_text(json.dumps(SUBMITTED), encoding="utf-8")
+        event_path.write_text(json.dumps(_with_base(SUBMITTED, base_sha)), encoding="utf-8")
         env = _make_env(workspace, event_path, INPUT_RUBRIC="weak-policy.yaml", **REVIEW_RUN)
         with patch.dict(os.environ, env, clear=False):
             os.environ.pop("GITHUB_BASE_REF", None)
-            with patch("entrypoint.RiskClassifier", StubClassifier), \
-                 patch("entrypoint.Github") as gh:
-                with pytest.raises(RubricUnavailableError):
+            # The real classifier too: rubric resolution consults it, and
+            # the run must stop before one is ever constructed (:935).
+            with patch("entrypoint.Github") as gh:
+                with pytest.raises(RubricUnavailableError,
+                                   match="does not exist at the base commit"):
                     main()
             gh.assert_not_called()
 
