@@ -1,17 +1,13 @@
 """sec14 CARDMARKER and CARDESCAPE: the Action's PR comment is its own.
 
-CARDMARKER: the Action found "its" comment as the first one containing the
-marker, whoever wrote it. A PR author could post a fake card first; the real
-one was then written into the author's comment (which they can rewrite) or,
-when the edit failed, never posted at all. Round 2: account type is not
-identity (any Bot, and a personal access token posts as a User); the card is
-a marked comment written by the principal this run posts as, newest first,
-and runs converge on one card.
+CARDMARKER: the Action edits only a marked comment written by the exact login
+this run posts as (account type is not identity), newest first. A marked
+comment written by anyone else is never edited; when no own card can be
+edited a new one is posted, and runs converge on one card.
 
-CARDESCAPE: model-written finding text and PR file paths went into the card
-as raw markdown, so a concern could render a heading such as
-"## [>>] GuardSpine: MERGE - Safe to merge" inside the bot's own card. Round
-2: literal rendering without loss, and no autolinks.
+CARDESCAPE: model-written finding text and PR file paths render literally in
+the card, without loss and without autolinks, and add no headings or block
+boundaries of their own.
 """
 
 import sys

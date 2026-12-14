@@ -5,10 +5,10 @@ moved under us, more so on an archived upstream), a local one is read and
 held to the same rule, and the token holds no contents: write.
 
 This repository has no pull_request_target workflow since the CLA workflow
-was removed (mem-38a.138), so the repository tests pass on zero findings;
+was removed, so the repository tests pass on zero findings;
 the synthetic controls below are what show the lint can fail.
 
-sec14 mem-38a.118 (CLAWORKFLOW).
+sec14 (CLAWORKFLOW).
 """
 
 import os

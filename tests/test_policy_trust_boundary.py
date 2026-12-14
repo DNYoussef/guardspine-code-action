@@ -1,16 +1,12 @@
 """sec14 POLICYBASE: a pull request must not supply the decision or risk policy
 that judges it.
 
-The rubric and .guardspine/config.yml already come from the base ref (see
-test_rubric_trust_boundary.py). INPUT_RISK_POLICY and a custom decision_policy
-file were still read from the workspace, which on a pull_request event is the
-PR head: a PR could set hard_block_rules: [] and be judged by that copy, and
-with auto_merge it would merge.
-
-A second door to the same room: load_policy("standard") looked for a file
-named `standard` in the current directory before the shipped profile. A
-container action runs with the workspace as its working directory, so a PR
-could add a file called `standard` and replace the default policy.
+On a pull request, INPUT_RISK_POLICY and a custom decision_policy are read
+from the base commit, as the rubric and .guardspine/config.yml are (see
+test_rubric_trust_boundary.py); the checkout's copy does not govern, and a
+policy the base commit lacks stops the run. Outside a pull request the
+workspace is read. The shipped profiles (standard, strict, advisory) always
+come from the package, whatever files the workspace holds.
 """
 
 import json
