@@ -194,8 +194,11 @@ def test_old_callers_see_no_change():
     assert _approval_events(_bundle()) == []
 
 
-def _run_main(event, reviews, env_extra=None, base_ref_env=None, auto_merge_spy=None, prs=None):
-    """Run main() with a real event file; return create_bundle kwargs and base ref."""
+def _run_main(event, reviews, env_extra=None, base_ref_env=None, auto_merge_spy=None, prs=None,
+              setup=None):
+    """Run main() with a real event file; return create_bundle kwargs, the base
+    ref left in the environment, and the decision policy text the engine got.
+    setup(workspace, event) may build a repository and return the event."""
     StubAnalyzer, StubClassifier, packet, raw_diff = _make_stubs()
     pii_client = _make_pii_client(raw_diff)
     seen = {}
@@ -207,6 +210,8 @@ def _run_main(event, reviews, env_extra=None, base_ref_env=None, auto_merge_spy=
 
     with tempfile.TemporaryDirectory() as tmp:
         workspace = Path(tmp)
+        if setup:
+            event = setup(workspace, event)
         event_path = workspace / "event.json"
         event_path.write_text(json.dumps(event), encoding="utf-8")
         gh = MagicMock()
@@ -237,11 +242,18 @@ def _run_main(event, reviews, env_extra=None, base_ref_env=None, auto_merge_spy=
                 generator.return_value.create_bundle.side_effect = _create_bundle
                 with pytest.raises(SystemExit):
                     main()
+                if engine.call_args:
+                    policy = Path(str(engine.call_args[0][0]))
+                    seen["policy_text"] = (policy.read_text(encoding="utf-8")
+                                           if policy.is_file() else None)
     return seen
 
 
-REVIEW_EVENT = {"pull_request": {"number": 7, "base": {"ref": "release/1.x"}}}
-SUBMITTED = {"pull_request": {"number": 7, "base": {"ref": "main"},
+# A usable base: the event names its commit and repository (entrypoint._pr_base).
+BASE = {"sha": "1" * 40, "repo": {"full_name": "o/r"}}
+REVIEW_EVENT = {"pull_request": {"number": 7, "base": {"ref": "release/1.x", **BASE}}}
+PR_EVENT = {"pull_request": {"number": 7, "base": BASE}}
+SUBMITTED = {"pull_request": {"number": 7, "base": {"ref": "main", **BASE},
                               "head": {"sha": HEAD}},
              "review": {"id": 901, "state": "approved"}}
 REVIEW_RUN = {"GITHUB_EVENT_NAME": "pull_request_review",
@@ -267,16 +279,70 @@ def test_approval_nonce_is_added_to_a_configured_nonce():
     assert seen["id_nonce"] == "run9/approvals:55"
 
 
-def test_review_event_recovers_the_base_ref_for_the_trust_boundary():
-    assert _run_main(REVIEW_EVENT, [])["base_ref"] == "release/1.x"
+POLICY = "custom-policy.yaml"
+BASE_POLICY = "name: base\nhard_block_rules: [x]\ncondition_rules: []\nmax_conditions: 2\n"
+OTHER_POLICY = "name: other\nhard_block_rules: []\ncondition_rules: []\nmax_conditions: 99\n"
 
 
-def test_runner_supplied_base_ref_is_never_overridden_by_the_event():
-    assert _run_main(REVIEW_EVENT, [], base_ref_env="main")["base_ref"] == "main"
+def _git(workspace, *args):
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-c", f"safe.directory={workspace}", "-c", "user.email=t@example.test",
+         "-c", "user.name=t", *args],
+        cwd=str(workspace), check=True, capture_output=True, text=True).stdout.strip()
 
 
-def test_event_without_a_base_ref_leaves_it_unset():
-    assert _run_main({"pull_request": {"number": 7}}, [])["base_ref"] is None
+def _policy_repo(branch=None):
+    """setup for _run_main: commit BASE_POLICY as the event's base commit, then
+    put OTHER_POLICY in the checkout, and on `branch` too when one is named."""
+    def setup(workspace, event):
+        _git(workspace, "init", "-q")
+        (workspace / POLICY).write_text(BASE_POLICY, encoding="utf-8")
+        _git(workspace, "add", POLICY)
+        _git(workspace, "commit", "-qm", "base")
+        sha = _git(workspace, "rev-parse", "HEAD")
+        (workspace / POLICY).write_text(OTHER_POLICY, encoding="utf-8")
+        if branch:
+            _git(workspace, "checkout", "-qb", branch)
+            _git(workspace, "commit", "-qam", "other")
+        event = copy.deepcopy(event)
+        event["pull_request"]["base"] = {"sha": sha, "repo": {"full_name": "o/r"}}
+        return event
+    return setup
+
+
+REVIEW_ONLY = {"pull_request": {"number": 7, "head": {"sha": HEAD}}, "review": {"id": 901}}
+
+
+def test_a_review_run_is_governed_by_the_event_sha_policy():
+    """A review event with no runner-supplied name: the policy committed at the
+    event's base SHA governs, not the checkout's, and no name is invented."""
+    seen = _run_main(REVIEW_ONLY, [], env_extra={**REVIEW_RUN, "INPUT_DECISION_POLICY": POLICY},
+                     setup=_policy_repo())
+    assert seen["policy_text"] == BASE_POLICY
+    assert seen["base_ref"] is None
+
+
+def test_a_runner_supplied_base_name_cannot_redirect_the_sha_reader():
+    """GITHUB_BASE_REF names a branch whose policy differs; the event SHA still governs."""
+    seen = _run_main(REVIEW_ONLY, [], env_extra={**REVIEW_RUN, "INPUT_DECISION_POLICY": POLICY},
+                     base_ref_env="other", setup=_policy_repo(branch="other"))
+    assert seen["policy_text"] == BASE_POLICY
+    assert seen["base_ref"] == "other"  # the runner's value is left alone, and unused
+
+
+def test_a_base_sha_without_a_base_name_runs():
+    seen = _run_main(PR_EVENT, [])
+    assert seen["human_review"]["status"] == "none"
+    assert seen["base_ref"] is None
+
+
+@pytest.mark.parametrize("base", [{"ref": "main"}, {"ref": "main", "sha": "1" * 40},
+                                  {"ref": "main", "repo": {"full_name": "o/r"}}])
+def test_a_base_name_without_a_sha_and_repository_refuses(base):
+    with pytest.raises(RubricUnavailableError):
+        _run_main({"pull_request": {"number": 7, "base": base}}, [])
 
 
 def test_head_moving_during_the_run_records_nothing(capsys):
@@ -293,7 +359,7 @@ def test_a_push_during_a_pr_run_still_merges_only_the_analyzed_head():
     analyzed.merge.return_value = SimpleNamespace(merged=True, sha="merged-sha", message="")
     pushed = _pr([])
     pushed.head = SimpleNamespace(sha="pushed-during-run", ref="feature")
-    seen = _run_main({"pull_request": {"number": 7}}, [],
+    seen = _run_main(PR_EVENT, [],
                      env_extra={"INPUT_AUTO_MERGE": "true"},
                      auto_merge_spy=_auto_merge, prs=[analyzed, pushed, pushed])
     assert seen["human_review"]["status"] == "unavailable"
@@ -302,7 +368,7 @@ def test_a_push_during_a_pr_run_still_merges_only_the_analyzed_head():
 
 
 def test_approval_is_bound_to_the_event_head_not_the_live_pr():
-    event = {"pull_request": {"number": 7, "base": {"ref": "main"},
+    event = {"pull_request": {"number": 7, "base": {"ref": "main", **BASE},
                               "head": {"sha": "event-head-older"}}}
     seen = _run_main(event, [_review("alice", "APPROVED")])
     assert seen["approvals"] == []
@@ -324,14 +390,19 @@ def test_review_run_never_auto_merges_but_a_pr_run_still_does():
     spy = MagicMock()
     _run_main(SUBMITTED, [], env_extra={**env, **REVIEW_RUN}, auto_merge_spy=spy)
     spy.assert_not_called()
-    _run_main({"pull_request": {"number": 7}}, [], env_extra=env, auto_merge_spy=spy)
+    _run_main(PR_EVENT, [], env_extra=env, auto_merge_spy=spy)
     spy.assert_called_once()
 
 
-def test_review_run_without_a_base_ref_stops_before_any_policy_is_read():
-    # _run_main swallows the SystemExit; nothing recorded means it stopped early.
-    assert _run_main({"pull_request": {"number": 7}, "review": {"id": 1}}, [],
-                     env_extra=REVIEW_RUN) == {}
+def test_review_run_without_a_base_sha_stops_before_any_policy_is_read():
+    readers = {name: MagicMock(side_effect=AssertionError(name)) for name in
+               ("_governing_policy_paths", "_base_file", "resolve_existing_file")}
+    with patch.multiple("entrypoint", **readers):
+        with pytest.raises(RubricUnavailableError, match="base commit SHA"):
+            _run_main({"pull_request": {"number": 7, "base": {"ref": "main"}},
+                       "review": {"id": 1}}, [], env_extra=REVIEW_RUN)
+    for name, reader in readers.items():
+        assert not reader.called, name
 
 
 def _base_commit(workspace: Path) -> str:
