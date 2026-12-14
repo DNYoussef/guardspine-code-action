@@ -89,6 +89,8 @@ def _jobs_violations(workflow: dict, root: Path, seen: set) -> list:
     return found
 
 
+DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
+
 def _ref_violations(uses: str, is_workflow: bool, where: str, root: Path, seen: set) -> list:
     """The pin rule for one uses: value. A remote action or reusable workflow
     is pinned by a full commit SHA. A local one (./path) is read from root and
@@ -116,6 +118,12 @@ def _ref_violations(uses: str, is_workflow: bool, where: str, root: Path, seen: 
     runs = doc.get("runs") or {}
     steps = runs.get("steps") or []  # whatever `using` says: only a composite has steps
     found = []
+    image = runs.get("image")
+    # A Docker action's image: a registry image is pinned by digest, as an
+    # action is by SHA; anything else is a Dockerfile path in the repository.
+    if image is not None and not (isinstance(image, str) and (
+            not image.startswith("docker://") or DIGEST.search(image))):
+        found.append(("unpinned", f"{where}: image {image}"))
     for step in steps:
         if step.get("uses"):
             found += _ref_violations(step["uses"], False, where, root, seen)
@@ -200,6 +208,23 @@ def test_local_actions_are_read_and_held_to_the_pin_rule(tmp_path):
     assert _kinds(step("./no/such/action"), tmp_path) == ["unpinned"]
     _write(tmp_path, "act/broken/action.yml", "runs: [unclosed\n")
     assert _kinds(step("./act/broken"), tmp_path) == ["unpinned"]
+
+
+def test_a_local_docker_action_image_is_held_to_the_pin_rule(tmp_path):
+    def step(uses):
+        return {**BASE, "jobs": {"j": {"steps": [{"uses": uses}]}}}
+    docker = "runs:\n  using: docker\n  image: {}\n"
+    _write(tmp_path, "act/tag/action.yml", docker.format("docker://alpine:latest"))
+    assert _kinds(step("./act/tag"), tmp_path) == ["unpinned"]
+    _write(tmp_path, "act/bare/action.yml", docker.format("docker://alpine"))
+    assert _kinds(step("./act/bare"), tmp_path) == ["unpinned"]
+    _write(tmp_path, "act/digest/action.yml",
+           docker.format("docker://alpine@sha256:" + "0" * 64))
+    assert _violations(step("./act/digest"), tmp_path) == []
+    _write(tmp_path, "act/file/action.yml", docker.format("Dockerfile"))
+    assert _violations(step("./act/file"), tmp_path) == []
+    _write(tmp_path, "act/odd/action.yml", docker.format("[docker://alpine]"))
+    assert _kinds(step("./act/odd"), tmp_path) == ["unpinned"]  # not a string
 
 
 @pytest.mark.parametrize("on", [
