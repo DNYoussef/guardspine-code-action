@@ -80,16 +80,38 @@ def test_run4_a_policy_only_in_the_pr_checkout_is_refused(tmp_path, monkeypatch)
         entrypoint._governing_policy_paths(tmp_path, "standard", "risk.yaml")
 
 
-def test_run5_no_pull_request_reads_the_workspace_even_with_a_base_name(tmp_path, monkeypatch):
-    """main read the base by name when GITHUB_BASE_REF was set. Now no PR means
-    the workspace is the governed branch, and main() then skips analysis."""
-    (tmp_path / "custom.yaml").write_text("x: 1\n", encoding="utf-8")
+def _run5_workspace(tmp_path, monkeypatch) -> None:
+    """A repository whose branch `main` holds BASE in mine.yaml while the
+    checkout holds CHECKOUT, an event with no pull request, and
+    GITHUB_BASE_REF=main: the name main's #58 reader used."""
+    _repo_with_base(tmp_path, {"mine.yaml": "rules: [base]\n"})
+    _git(tmp_path, "branch", "-M", "main")
+    (tmp_path / "mine.yaml").write_text("rules: [checkout]\n", encoding="utf-8")
     event = tmp_path / "event.json"
     event.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     monkeypatch.setenv("GITHUB_BASE_REF", "main")
-    decision, _ = entrypoint._governing_policy_paths(tmp_path, "custom.yaml", None)
-    assert Path(decision) == tmp_path / "custom.yaml"
+
+
+def test_run5_no_pull_request_reads_the_rubric_from_the_checkout_not_the_named_base(
+        tmp_path, monkeypatch):
+    """main read the rubric at the base branch NAME when GITHUB_BASE_REF was set.
+    Now no pull request means the workspace is the governed branch: the
+    checkout's bytes, not the bytes committed on `main`."""
+    _run5_workspace(tmp_path, monkeypatch)
+    path = entrypoint._governing_rubric_path(tmp_path, "mine.yaml")
+    assert path.read_text(encoding="utf-8") == "rules: [checkout]\n"
+
+
+def test_run5_main_then_skips_analysis(tmp_path, monkeypatch, capsys):
+    _run5_workspace(tmp_path, monkeypatch)
+    env = _make_env(tmp_path, tmp_path / "event.json", INPUT_RUBRIC="mine.yaml")
+    with patch.dict(os.environ, env, clear=False), patch("entrypoint.Github") as gh:
+        with pytest.raises(SystemExit) as exited:
+            main()
+    assert exited.value.code == 0
+    assert "Not a pull request event, skipping analysis" in capsys.readouterr().out
+    gh.assert_not_called()
 
 
 # Ordering and runs 3 and 6 go through main().
