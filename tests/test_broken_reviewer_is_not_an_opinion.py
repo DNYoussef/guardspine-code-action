@@ -607,3 +607,50 @@ def test_a_broken_reviewer_is_not_quoted_to_its_peers():
     assert "rejected" not in prompt.lower(), prompt[:400]
     assert prompt.count("### Reviewer") == 1, "a failed reviewer was quoted as a peer"
     assert "No test for the zero-size case" in prompt, "the real peer opinion went missing"
+
+
+def test_a_failed_concentrate_attempt_is_sealed_as_failed_and_others_are_not_sealed():
+    """Merge rule for reviews_sealed: a failed Concentrate attempt is sealed with
+    failed: true (by review_failed, so a schema rejection counts); a failed
+    attempt from any other provider is not sealed; only failed: false entries
+    are usable reviews."""
+    from unittest.mock import MagicMock
+    from src.bundle_generator import BundleGenerator
+
+    pr = MagicMock()
+    pr.number = 1
+    pr.title = "Test PR"
+    pr.created_at.isoformat.return_value = "2026-02-08T00:00:00Z"
+    pr.user.login = "testuser"
+    pr.base.ref = "main"
+    pr.head.ref = "feature"
+
+    def as_(review, provider, name):
+        return dict(review, provider=provider, model_name=name, model_id=name,
+                    prompt_hash="p-" + name, response_hash="r-" + name)
+
+    reviews = [
+        as_(schema_rejected(), "concentrate", "conc-bad"),
+        as_(schema_rejected(), "openrouter", "or-bad"),
+        as_(good(), "openrouter", "ok"),
+    ]
+    bundle = BundleGenerator().create_bundle(
+        pr=pr,
+        analysis={
+            "files_changed": 1, "lines_added": 1, "lines_removed": 0,
+            "diff_hash": "sha256:test", "files": [],
+            "multi_model_review": {"reviews": reviews, "models_used": 1, "models_failed": 2},
+        },
+        risk_result={"risk_tier": "L1", "findings": [], "requires_approval": False},
+        repository="o/r",
+        commit_sha="sha",
+    )
+    sealed = next((e.get("payload") or e.get("data") or {})["reviews_sealed"]
+                  for e in bundle["events"]
+                  if "reviews_sealed" in (e.get("payload") or e.get("data") or {}))
+
+    by_id = {r["model_id"]: r for r in sealed}
+    assert set(by_id) == {"conc-bad", "ok"}, list(by_id)
+    assert by_id["conc-bad"]["failed"] is True
+    assert by_id["ok"]["failed"] is False
+    assert [r["model_id"] for r in sealed if not r["failed"]] == ["ok"]
