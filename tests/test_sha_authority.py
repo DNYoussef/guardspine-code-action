@@ -91,6 +91,7 @@ def _run5_workspace(tmp_path, monkeypatch) -> None:
     event.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
     monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")  # a branch run, whatever job runs the suite
 
 
 def test_run5_no_pull_request_reads_the_rubric_from_the_checkout_not_the_named_base(
