@@ -135,13 +135,13 @@ def _repo(tmp_path: Path, base_has_rubric: bool) -> Path:
     return repo
 
 
-def test_an_unresolvable_rubric_raises_rather_than_substituting(tmp_path, monkeypatch):
+def test_an_unresolvable_rubric_raises_rather_than_substituting(tmp_path, monkeypatch, on_pr):
     """The contract: entrypoint exposes the refusal as an error the caller
     cannot ignore, instead of returning None and letting `default` govern."""
     import entrypoint
 
     repo = _repo(tmp_path, base_has_rubric=False)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     with pytest.raises(entrypoint.RubricUnavailableError) as exc:
         entrypoint._trusted_rubric_path(repo, "rubrics/policy.yaml")
@@ -154,12 +154,12 @@ def test_an_unresolvable_rubric_raises_rather_than_substituting(tmp_path, monkey
     )
 
 
-def test_a_rubric_present_on_the_base_ref_still_governs(tmp_path, monkeypatch):
+def test_a_rubric_present_on_the_base_ref_still_governs(tmp_path, monkeypatch, on_pr):
     """Counterweight, the overwhelmingly common case."""
     import entrypoint
 
     repo = _repo(tmp_path, base_has_rubric=True)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     path = entrypoint._trusted_rubric_path(repo, "rubrics/policy.yaml")
     assert path is not None
@@ -174,17 +174,18 @@ def test_outside_a_pull_request_nothing_changes(tmp_path, monkeypatch):
 
     repo = _repo(tmp_path, base_has_rubric=True)
     monkeypatch.delenv("GITHUB_BASE_REF", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
 
     assert entrypoint._trusted_rubric_path(repo, "rubrics/policy.yaml") is not None
 
 
-def test_a_shipped_pack_is_unaffected(tmp_path, monkeypatch):
+def test_a_shipped_pack_is_unaffected(tmp_path, monkeypatch, on_pr):
     """Shipped packs come from the installed distribution, not the repo, so the
     base ref has nothing to say about them and they must keep resolving."""
     import entrypoint
 
     repo = _repo(tmp_path, base_has_rubric=True)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     resolved = entrypoint._governing_rubric_path(repo, "security")
     assert resolved is not None, "a shipped pack stopped resolving on a PR"

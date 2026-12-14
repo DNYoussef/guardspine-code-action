@@ -11,6 +11,8 @@ These tests are intentionally strict. They lock behavior for:
 
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -18,6 +20,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import yaml
 from guardspine_prompts import rubric_dir
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,11 +34,78 @@ from entrypoint import _map_findings, fetch_pr_diff, main, set_output
 from src.decision_engine import DecisionEngine, Finding as DecisionFinding
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """safe_load keeps the last of two equal keys, so `image: Dockerfile` after
+    a mutable image would pass. This loader refuses such a file, and any merge
+    key. The same loader is in test_workflow_pins.py."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = []
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                # A merge source is flattened without this check, so its own
+                # duplicates would pass; these files need no merge keys.
+                raise yaml.constructor.ConstructorError(
+                    None, None, "merge keys (<<) are not allowed in these files", key_node.start_mark)
+            key = self.construct_object(key_node, deep=deep)
+            if key in keys:
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"duplicate key {key!r}", key_node.start_mark)
+            keys.append(key)
+        return super().construct_mapping(node, deep=deep)
+
+
 class TestActionSupplyChainRegressions(unittest.TestCase):
     def test_action_uses_checked_out_dockerfile_not_mutable_main_image(self):
         action_yml = (ROOT / "action.yml").read_text(encoding="utf-8")
         self.assertIn("image: 'Dockerfile'", action_yml)
         self.assertNotIn("ghcr.io/dnyoussef/codeguard-action:main", action_yml)
+
+    # main builds the checked-out Dockerfile (test above). The pattern below is
+    # the release-line rule, kept only to refuse mutable references.
+    # Never a mutable tag (:latest, :v2, :main) or a bare image name, which
+    # can change under a user who pinned the action itself, nor an image from
+    # another repository.
+    PINNED_IMAGE = re.compile(
+        r"Dockerfile|docker://ghcr\.io/dnyoussef/guardspine-code-action(?::[\w.-]+)?@sha256:[0-9a-f]{64}")
+
+    @classmethod
+    def image_is_pinned(cls, image) -> bool:
+        return isinstance(image, str) and cls.PINNED_IMAGE.fullmatch(image) is not None
+
+    def test_action_yml_parses_without_duplicate_keys_and_runs_the_dockerfile(self):
+        # The pick's strict loader, held to main's rule (image is the Dockerfile).
+        runs = yaml.load((ROOT / "action.yml").read_text(encoding="utf-8"), Loader=_StrictLoader)["runs"]
+        self.assertEqual(runs["using"], "docker")
+        self.assertEqual(runs["image"], "Dockerfile")
+
+    def test_mutable_image_references_are_rejected(self):
+        name = "ghcr.io/dnyoussef/guardspine-code-action"
+        for image in (f"docker://{name}:latest", f"docker://{name}:v2",
+                      f"docker://{name}:main", f"docker://{name}", "docker://alpine",
+                      "alpine", f"docker://{name}@sha256:abc123", f"docker://{name}:sha256",
+                      f"docker://ghcr.io/someone-else/guardspine-code-action@sha256:{'0' * 64}",
+                      f"docker://ghcr.io/dnyoussef/guardspine-code-actlon@sha256:{'0' * 64}"):
+            self.assertFalse(self.image_is_pinned(image), image)
+        for image in ("Dockerfile", f"docker://{name}@sha256:{'0' * 64}",
+                      f"docker://{name}:2.8.0@sha256:{'a' * 64}"):
+            self.assertTrue(self.image_is_pinned(image), image)
+
+    def test_a_duplicate_image_key_is_refused(self):
+        mutable = "docker://ghcr.io/dnyoussef/guardspine-code-action:main"
+        for first, second in ((mutable, "Dockerfile"), ("Dockerfile", mutable)):
+            text = f"runs:\n  using: docker\n  image: {first}\n  image: {second}\n"
+            with self.assertRaisesRegex(yaml.constructor.ConstructorError, "duplicate key"):
+                yaml.load(text, Loader=_StrictLoader)
+
+    def test_a_merge_key_is_refused_and_a_plain_alias_still_loads(self):
+        merged = ("runs:\n  using: docker\n  <<: {image: docker://ghcr.io/dnyoussef/"
+                  "guardspine-code-action:main, image: Dockerfile}\n")
+        with self.assertRaisesRegex(yaml.constructor.ConstructorError, "merge keys"):
+            yaml.load(merged, Loader=_StrictLoader)
+        aliased = yaml.load("img: &i Dockerfile\nruns:\n  using: docker\n  image: *i\n",
+                            Loader=_StrictLoader)
+        self.assertEqual(aliased["runs"]["image"], "Dockerfile")
 
 
 class TestRubricSchemaCompatibility(unittest.TestCase):
@@ -349,13 +419,32 @@ class TestDecisionPolicyResolutionRegression(unittest.TestCase):
     def test_main_resolves_decision_policy_relative_to_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
-            event_path = workspace / "event.json"
-            event_path.write_text(json.dumps({"pull_request": {"number": 7}}), encoding="utf-8")
             policy_path = workspace / "custom-policy.yaml"
             policy_path.write_text(
                 "name: local\nhard_block_rules: []\ncondition_rules: []\nmax_conditions: 2\n",
                 encoding="utf-8",
             )
+            # On a pull request the policy is read from the base commit, so it
+            # is committed there; the event names that commit.
+            git = ["git", "-c", f"safe.directory={workspace}"]
+            subprocess.run([*git, "init", "-q"], cwd=str(workspace), check=True, capture_output=True)
+            subprocess.run([*git, "add", "custom-policy.yaml"], cwd=str(workspace), check=True,
+                           capture_output=True)
+            subprocess.run([*git, "-c", "user.email=t@example.test", "-c", "user.name=t",
+                            "commit", "-qm", "base"], cwd=str(workspace), check=True,
+                           capture_output=True)
+            base_sha = subprocess.run([*git, "rev-parse", "HEAD"], cwd=str(workspace), check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            committed = policy_path.read_text(encoding="utf-8")
+            # The PR head edits the policy; that copy must not govern.
+            policy_path.write_text(
+                "name: pr-edit\nhard_block_rules: []\ncondition_rules: []\nmax_conditions: 99\n",
+                encoding="utf-8",
+            )
+            event_path = workspace / "event.json"
+            event_path.write_text(json.dumps({"pull_request": {
+                "number": 7, "base": {"sha": base_sha, "repo": {"full_name": "o/r"}}}}),
+                encoding="utf-8")
 
             pr = MagicMock()
             pr.number = 7
@@ -436,10 +525,13 @@ class TestDecisionPolicyResolutionRegression(unittest.TestCase):
 
             self.assertEqual(exit_ctx.exception.code, 0)
             called_policy = mock_engine.call_args[0][0]
+            # A PR run hands the engine the base commit's copy of the file,
+            # not the checkout's, which the PR changed after the base.
+            self.assertNotEqual(Path(called_policy), policy_path)
             self.assertEqual(
-                Path(called_policy).resolve(),
-                policy_path.resolve(),
-                "Decision policy must resolve relative to workspace",
+                Path(called_policy).read_text(encoding="utf-8"),
+                committed,
+                "Decision policy must be the base commit's copy",
             )
 
 

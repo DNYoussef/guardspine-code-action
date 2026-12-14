@@ -17,6 +17,7 @@ Provable findings (deterministic detections) can hard-block.
 Opinion findings (model-generated) are advisory-only.
 """
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -90,9 +91,14 @@ _DEFAULT_POLICY = {
 
 def load_policy(name_or_path: str = "standard") -> dict[str, Any]:
     """Load a policy profile by name or file path."""
-    path = Path(name_or_path)
-    if not path.exists():
+    # Shipped profile names first. A container action's working directory is
+    # the PR checkout, so a file there named `standard` must not replace the
+    # built-in policy that judges the PR. Only an exact shipped name is
+    # reserved: "./strict" or "strict.yaml" is a path the caller chose.
+    if name_or_path in {p.stem for p in _PROFILES_DIR.glob("*.yaml")}:
         path = _PROFILES_DIR / f"{name_or_path}.yaml"
+    else:
+        path = Path(name_or_path)
     if not path.exists():
         raise FileNotFoundError(f"Decision policy not found: {name_or_path}")
     with open(path, "r", encoding="utf-8") as f:
@@ -201,6 +207,63 @@ class DecisionEngine:
 # Renderer
 # ---------------------------------------------------------------------------
 
+_MD_PUNCT = re.compile(r"([!-/:-@\[-`{-~])")  # all ASCII punctuation
+_LINE_BREAK = re.compile(r"\r\n|[\r\n]")
+# A word that stays text: runs of letters joined by ' or -, with plain
+# sentence punctuation at its edges. Group 1 is the word itself; \w also
+# admits numeric characters (superscripts, Roman numerals), so _md_text
+# additionally requires isalpha() of every character but ' and -.
+_PLAIN_WORD = re.compile(r"[(\"']*([^\W\d_]+(?:['-][^\W\d_]+)*)[)\"'.,;:!?]*")
+# 7 or more letters a-f could be a commit SHA, unless the run touches another
+# ASCII letter ("feedback"). Explicit ASCII classes, not IGNORECASE: case
+# folding would let the Kelvin sign and the long s count as k and s.
+_HEX_RUN = re.compile(r"(?<![A-Za-z])[a-fA-F]{7,}(?![A-Za-z])")
+
+
+def _md_code(text: Any) -> str:
+    """Untrusted text as one code span, every character kept.
+
+    The fence is one backtick longer than the longest run inside, and a
+    space pads content the renderer would otherwise trim. Line breaks
+    become spaces, which is what a renderer makes of them in a span."""
+    body = _LINE_BREAK.sub(" ", str(text))
+    fence = "`" * (max(map(len, re.findall(r"`+", body)), default=0) + 1)
+    if body[:1] == "`" or body[-1:] == "`" or (body[:1] == body[-1:] == " " and body.strip()):
+        body = f" {body} "
+    return f"{fence}{body}{fence}"
+
+
+def _md_text(text: Any) -> str:
+    """Untrusted text (model concerns, finding messages) as literal markdown
+    on one line: no headings, links, HTML, mentions or line breaks, and no
+    character lost.
+
+    One rule: a word of letters only (_PLAIN_WORD) with no SHA-like run
+    stays text, with a backslash before ASCII punctuation, CommonMark's
+    lossless escape; so does a token with no letter or digit at all, which
+    can form no link. Every other word is a code span, because GitHub links
+    URLs, www., @mentions, issue numbers, owner/repo#9, custom references
+    and SHAs after rendering, everywhere except code. No word holding a
+    digit stays text. Trailing sentence punctuation stays outside the span.
+
+    Residual: a repository's own custom autolink whose identifier is letters
+    only cannot be ruled out without that repository's autolink list; it can
+    only point at the URL template the repository's admin configured."""
+    out = []
+    for token in re.split(r"(\s+)", _LINE_BREAK.sub(" ", str(text))):
+        plain = _PLAIN_WORD.fullmatch(token)
+        letters = plain.group(1) if plain else ""
+        word = token.rstrip(".,;:!?")
+        if not token or token.isspace():
+            out.append(token)
+        elif (letters and all(c.isalpha() or c in "'-" for c in letters)
+              and not _HEX_RUN.search(letters)) or not any(c.isalnum() for c in token):
+            out.append(_MD_PUNCT.sub(r"\\\1", token))
+        else:
+            out.append(_md_code(word) + _MD_PUNCT.sub(r"\\\1", token[len(word):]))
+    return "".join(out)
+
+
 def render_decision_card(packet: DecisionPacket) -> str:
     """Render a DecisionPacket as a GitHub PR comment (markdown)."""
     icon = {"merge": ">>", "merge-with-conditions": "!!", "block": "XX"}
@@ -212,7 +275,7 @@ def render_decision_card(packet: DecisionPacket) -> str:
     decision = packet.effective_decision
     render_conditions = list(packet.conditions)
 
-    if packet.review_gate_reason and packet.decision != "block":
+    if packet.review_gate_reason:
         render_conditions.insert(
             0,
             Finding(
@@ -243,16 +306,16 @@ def render_decision_card(packet: DecisionPacket) -> str:
         lines.append("### Hard Blocks (provable failures)")
         lines.append("")
         for f in packet.hard_blocks:
-            loc = f" (`{f.location}`)" if f.location else ""
-            lines.append(f"- **{f.severity.upper()}** [{f.category}]{loc}: {f.description}")
+            loc = f" ({_md_code(f.location)})" if f.location else ""
+            lines.append(f"- **{f.severity.upper()}** [{f.category}]{loc}: {_md_text(f.description)}")
         lines.append("")
 
     if render_conditions:
         lines.append("### Reviewer Action Required (max 2)")
         lines.append("")
         for i, f in enumerate(render_conditions, 1):
-            loc = f" (`{f.location}`)" if f.location else ""
-            lines.append(f"{i}. **{f.severity.upper()}** [{f.category}]{loc}: {f.description}")
+            loc = f" ({_md_code(f.location)})" if f.location else ""
+            lines.append(f"{i}. **{f.severity.upper()}** [{f.category}]{loc}: {_md_text(f.description)}")
             lines.append(f"   > {f.recommendation}")
         lines.append("")
 
@@ -260,7 +323,7 @@ def render_decision_card(packet: DecisionPacket) -> str:
         lines.append(f"<details><summary>Advisory ({len(packet.advisory)} items)</summary>")
         lines.append("")
         for f in packet.advisory:
-            lines.append(f"- [{f.severity}] {f.description}")
+            lines.append(f"- [{f.severity}] {_md_text(f.description)}")
         lines.append("")
         lines.append("</details>")
         lines.append("")

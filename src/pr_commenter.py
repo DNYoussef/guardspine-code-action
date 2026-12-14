@@ -6,6 +6,7 @@
 PR Commenter - Posts risk summaries as PR comments.
 """
 
+import functools
 from typing import Any
 from github import Github
 from github.Repository import Repository
@@ -68,20 +69,72 @@ class PRCommenter:
             review_coverage=review_coverage,
         )
 
-        # Check for existing comment to update
-        existing_comment = self._find_existing_comment()
+        self._upsert_comment(comment_body)
 
-        if existing_comment:
-            existing_comment.edit(comment_body)
-        else:
-            self.pr.create_issue_comment(comment_body)
+    @functools.cached_property
+    def _poster_login(self) -> str | None:
+        """The account this run's comments are authored by, asked once; None
+        when it cannot be learned.
 
-    def _find_existing_comment(self):
-        """Find existing GuardSpine comment if any."""
-        for comment in self.pr.get_issue_comments():
-            if self.COMMENT_MARKER in comment.body:
-                return comment
+        In order, first answer wins: GraphQL viewer (any token; for an App
+        installation token it is expected to name the app's bot -- UNVERIFIED
+        against a live App token), then GET /user (a personal access token).
+        Nothing is guessed: an unknown poster edits no comment.
+        """
+        lookups = (
+            lambda: self.gh.requester.graphql_query(
+                "query { viewer { login } }", {})[1]["data"]["viewer"]["login"],
+            lambda: self.gh.get_user().login,
+        )
+        for lookup in lookups:
+            try:
+                login = lookup()
+            except Exception:
+                continue
+            if isinstance(login, str) and login:
+                return login
         return None
+
+    def _find_existing_comments(self) -> list:
+        """This Action's own GuardSpine comments, newest first.
+
+        Identity, not account type: anyone can type the marker, and another
+        app is a Bot too. Only a marked comment written by the account this
+        run posts as is the card: its author login equals the poster's login
+        exactly. Logins are unique across users and apps, so that is identity;
+        another spelling is another principal as far as this run can prove.
+        An unknown poster owns no comment.
+        """
+        login = self._poster_login
+        if login is None:
+            # ponytail: both lookups failed, so every run posts one new card
+            # (the ceiling: one extra card per run). Upgrade path: learn the
+            # login from the comment this run creates, then prune our older
+            # cards by that login.
+            print("::warning::Could not learn which account posts this run's comments; "
+                  "posting a new GuardSpine card instead of updating one")
+            return []
+
+        found = [
+            comment for comment in self.pr.get_issue_comments()
+            if self.COMMENT_MARKER in (comment.body or "")
+            and getattr(getattr(comment, "user", None), "login", None) == login
+        ]
+        return found[::-1]  # the API lists oldest first
+
+    def _upsert_comment(self, body: str) -> None:
+        """Update the newest card this run can edit; post one only if none.
+
+        Newest first, so a run that had to post a new card is the card the
+        next run updates, and successive runs converge on one card.
+        """
+        for existing in self._find_existing_comments():
+            try:
+                existing.edit(body)
+                return
+            except Exception as exc:
+                print(f"::warning::Could not update a GuardSpine comment ({exc}); trying the next")
+        self.pr.create_issue_comment(body)
 
     # Governance language rewrites: static-analysis -> governance framing
     GOVERNANCE_REWRITES = {
@@ -256,6 +309,9 @@ class PRCommenter:
         skipped = review_coverage.get("skipped")
         if skipped:
             note += f"; {skipped} configured model(s) skipped (no provider key in this run)"
+        if review_coverage.get("truncated"):
+            note += (f"; they saw the first {review_coverage.get('reviewed_chars')} of "
+                     f"{review_coverage.get('diff_chars')} characters of the diff")
         return note
 
     def post_decision_card(
@@ -272,11 +328,7 @@ class PRCommenter:
         if coverage_note:
             body += f"\n\n> {coverage_note}"
 
-        existing = self._find_existing_comment()
-        if existing:
-            existing.edit(body)
-        else:
-            self.pr.create_issue_comment(body)
+        self._upsert_comment(body)
 
     def post_approval_request(
         self,

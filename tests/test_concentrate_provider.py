@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -352,6 +353,16 @@ def _run_real_entrypoint(event, gateway, extra_env=None, finding_message="Builds
 
     with tempfile.TemporaryDirectory() as tmp:
         ws = Path(tmp)
+        # A pull request is governed by its base commit, which the event names;
+        # the workspace holds that commit so the base reader can open it.
+        git = ["git", "-c", f"safe.directory={ws}"]
+        subprocess.run([*git, "init", "-q"], cwd=str(ws), check=True, capture_output=True)
+        subprocess.run([*git, "-c", "user.email=t@example.test", "-c", "user.name=t", "commit",
+                        "-q", "--allow-empty", "-m", "base"], cwd=str(ws), check=True, capture_output=True)
+        base_sha = subprocess.run([*git, "rev-parse", "HEAD"], cwd=str(ws), check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        event = {**event, "pull_request": {**event["pull_request"],
+                                           "base": {"sha": base_sha, "repo": {"full_name": "o/r"}}}}
         ev = ws / "event.json"
         ev.write_text(json.dumps(event), encoding="utf-8")
         pr = MagicMock(number=7, title="t", state="open", mergeable=True)

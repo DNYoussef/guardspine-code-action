@@ -112,9 +112,9 @@ def _rules_at(path) -> list[str]:
 # The property
 # ---------------------------------------------------------------------------
 
-def test_a_pr_cannot_swap_the_rubric_that_reviews_it(tmp_path, monkeypatch):
+def test_a_pr_cannot_swap_the_rubric_that_reviews_it(tmp_path, monkeypatch, on_pr):
     repo = _repo_with(tmp_path, STRICT, PERMISSIVE)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     resolved = _resolve(repo, "rubrics/policy.yaml")
     ids = _rules_at(resolved)
@@ -126,13 +126,13 @@ def test_a_pr_cannot_swap_the_rubric_that_reviews_it(tmp_path, monkeypatch):
     )
 
 
-def test_a_pr_cannot_introduce_a_rubric_to_govern_itself(tmp_path, monkeypatch, capsys):
+def test_a_pr_cannot_introduce_a_rubric_to_govern_itself(tmp_path, monkeypatch, on_pr, capsys):
     """Absent on the base ref, present in the PR. Proposing is fine; being
     judged by your own proposal is not."""
     import entrypoint
 
     repo = _repo_with(tmp_path, None, PERMISSIVE)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     # The refusal is now fatal rather than a fallback to `default`: the PR's
     # rubric cannot govern because nothing governs, and the scan stops.
@@ -141,11 +141,11 @@ def test_a_pr_cannot_introduce_a_rubric_to_govern_itself(tmp_path, monkeypatch, 
     assert "HEAD-PERMISSIVE-1" not in str(exc.value)
 
 
-def test_the_refusal_is_loud(tmp_path, monkeypatch, capsys):
+def test_the_refusal_is_loud(tmp_path, monkeypatch, on_pr, capsys):
     """A silent fallback is how the v2.4.0 base-ref failure went unnoticed for
     a release: the scan looked clean and enforced something else."""
     repo = _repo_with(tmp_path, None, PERMISSIVE)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     import entrypoint
 
@@ -156,10 +156,10 @@ def test_the_refusal_is_loud(tmp_path, monkeypatch, capsys):
     assert "merge" in msg.lower(), "the refusal does not say how to fix it"
 
 
-def test_a_rubrics_dir_is_not_a_way_around_it(tmp_path, monkeypatch):
+def test_a_rubrics_dir_is_not_a_way_around_it(tmp_path, monkeypatch, on_pr):
     """Same escape, one indirection further out."""
     repo = _repo_with(tmp_path, STRICT, PERMISSIVE, path="custom/policy.yaml")
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     resolved = _resolve(repo, "policy.yaml", rubrics_dir=repo / "custom")
     ids = _rules_at(resolved)
@@ -170,10 +170,10 @@ def test_a_rubrics_dir_is_not_a_way_around_it(tmp_path, monkeypatch):
 # What must keep working -- a boundary that breaks the product is not a fix
 # ---------------------------------------------------------------------------
 
-def test_an_unchanged_repo_rubric_still_governs(tmp_path, monkeypatch):
+def test_an_unchanged_repo_rubric_still_governs(tmp_path, monkeypatch, on_pr):
     """The overwhelmingly common case: the rubric is the same on both sides."""
     repo = _repo_with(tmp_path, STRICT, STRICT)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     assert "BASE-STRICT-1" in _rules_at(_resolve(repo, "rubrics/policy.yaml"))
 
@@ -184,16 +184,17 @@ def test_outside_a_pull_request_the_workspace_is_trusted(tmp_path, monkeypatch):
     push-triggered scans for no security gain."""
     repo = _repo_with(tmp_path, STRICT, PERMISSIVE)
     monkeypatch.delenv("GITHUB_BASE_REF", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
 
     ids = _rules_at(_resolve(repo, "rubrics/policy.yaml"))
     assert ids, "a non-PR run was left with no rubric at all"
 
 
-def test_a_shipped_pack_name_is_not_affected(tmp_path, monkeypatch):
+def test_a_shipped_pack_name_is_not_affected(tmp_path, monkeypatch, on_pr):
     """Built-in packs ship inside the container and are not repo content, so
     the base ref has nothing to say about them."""
     repo = _repo_with(tmp_path, STRICT, PERMISSIVE)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     from src.risk_classifier import RiskClassifier
 
@@ -238,12 +239,12 @@ def _governing(workspace: Path, rubric: str, rubrics_dir=None):
     return entrypoint._governing_rubric_path(workspace, rubric, rubrics_dir)
 
 
-def test_a_pr_cannot_plant_a_rubric_in_the_builtin_directory(tmp_path, monkeypatch):
+def test_a_pr_cannot_plant_a_rubric_in_the_builtin_directory(tmp_path, monkeypatch, on_pr):
     repo = _repo_with(tmp_path, STRICT, STRICT)
     planted = repo / "rubrics" / "builtin" / "sneaky.yaml"
     planted.parent.mkdir(parents=True, exist_ok=True)
     planted.write_text(yaml.dump(PERMISSIVE), encoding="utf-8")
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     import entrypoint
 
@@ -255,11 +256,11 @@ def test_a_pr_cannot_plant_a_rubric_in_the_builtin_directory(tmp_path, monkeypat
     )
 
 
-def test_a_genuinely_shipped_pack_still_governs(tmp_path, monkeypatch):
+def test_a_genuinely_shipped_pack_still_governs(tmp_path, monkeypatch, on_pr):
     """The counterweight: packs that ship inside the container are ours, not
     repo content, and must keep working on a PR."""
     repo = _repo_with(tmp_path, STRICT, STRICT)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     resolved = _governing(repo, "security")
     assert resolved is not None, "a shipped pack stopped resolving on a PR"
@@ -268,9 +269,9 @@ def test_a_genuinely_shipped_pack_still_governs(tmp_path, monkeypatch):
     assert "HEAD-PERMISSIVE-1" not in ids
 
 
-def test_the_explicit_path_case_still_holds_through_the_one_decision(tmp_path, monkeypatch):
+def test_the_explicit_path_case_still_holds_through_the_one_decision(tmp_path, monkeypatch, on_pr):
     repo = _repo_with(tmp_path, STRICT, PERMISSIVE)
-    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    on_pr(repo)
 
     ids = _rules_at(_governing(repo, "rubrics/policy.yaml"))
     assert "BASE-STRICT-1" in ids
