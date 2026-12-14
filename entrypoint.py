@@ -326,6 +326,8 @@ class BaseUnreadableError(RubricUnavailableError):
     """
 
 
+_PR_EVENTS = {"pull_request", "pull_request_target", "pull_request_review",
+              "pull_request_review_comment"}
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
@@ -823,26 +825,31 @@ def main():
     workspace = Path(get_env("GITHUB_WORKSPACE", ".")).resolve()
     rubrics_dir = resolve_path(get_env("INPUT_RUBRICS_DIR", ".guardspine/rubrics"), workspace)
     bundle_dir = resolve_path(get_env("INPUT_BUNDLE_DIR", ".guardspine/bundles"), workspace) or (workspace / ".guardspine" / "bundles")
-    decision_policy, risk_policy_path = _governing_policy_paths(
-        workspace, decision_policy_raw, get_env("INPUT_RISK_POLICY"),
-    )
 
     # Load event data
     with open(get_env("GITHUB_EVENT_PATH")) as f:
         event = json.load(f)
 
-    # GITHUB_BASE_REF is only set on pull_request events, and it is what keeps a
-    # PR from supplying its own rubric. A pull_request_review run must not lose
-    # that protection, so take the base ref from the event before any rubric is
-    # resolved, and stop if there isn't one. Never override the runner's value.
-    is_review_event = get_env("GITHUB_EVENT_NAME") == "pull_request_review"
-    event_pr = event.get("pull_request", {})
-    event_base_ref = event_pr.get("base", {}).get("ref")
-    if event_base_ref and not get_env("GITHUB_BASE_REF"):
-        os.environ["GITHUB_BASE_REF"] = event_base_ref
-    if is_review_event and not get_env("GITHUB_BASE_REF"):
-        print("::error::pull_request_review event has no base ref; refusing to trust the checkout's policy")
-        sys.exit(1)
+    # What governs a pull request is the base commit the event names
+    # (_pr_base: pull_request.base.sha and base.repo.full_name) and nothing
+    # else: not GITHUB_BASE_REF, not base.ref, not a branch name in the
+    # checkout. It is validated here, before any policy or rubric is read, so
+    # a run that cannot name its base stops having read none. A PR event type
+    # whose payload has no pull request is refused rather than read as a
+    # branch run.
+    event_name = get_env("GITHUB_EVENT_NAME")
+    is_review_event = event_name == "pull_request_review"
+    event_pr = event.get("pull_request") or {}
+    if event_name in _PR_EVENTS and not event_pr:
+        raise RubricUnavailableError(
+            f"The {event_name} event has no pull request in its payload, so the "
+            "base that governs it cannot be identified."
+        )
+    _pr_base()
+
+    decision_policy, risk_policy_path = _governing_policy_paths(
+        workspace, decision_policy_raw, get_env("INPUT_RISK_POLICY"),
+    )
 
     # On a pull request an unresolvable rubric raises RubricUnavailableError
     # (caught at the boundary below) instead of returning None, so there is no
