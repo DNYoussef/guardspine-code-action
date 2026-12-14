@@ -2,13 +2,12 @@
 review of the whole diff.
 
 The models see diff_content[:15000] (round 1) and [:6000] (cross-check
-rounds). Before this fix review_coverage still said complete, an approve
-consensus stood, the decision was a clean merge and auto_merge merged it. A PR
-could put one long line first and push the hunk that matters out of view.
+rounds). When the diff is longer, review_coverage records the truncation,
+an approve consensus becomes comment, the decision is at most
+merge-with-conditions, and auto_merge does not run.
 
-Second half: the diff sat inside a plain ``` fence, so a diff line of ```
-closed it and whatever followed read as prompt text. The block is now
-delimited by a random per-run marker the diff cannot predict.
+The diff is delimited in the prompt by a random per-run marker instead
+of a code fence.
 """
 
 import json
