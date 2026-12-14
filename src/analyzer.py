@@ -732,8 +732,19 @@ class DiffAnalyzer:
         except Exception as e:
             # No tier without a parsed diff: count review as wanted whenever it
             # is switched on, so a skipped model is never hidden.
-            return self._attach_skipped(self._fallback_analysis(diff_content),
-                                        review_wanted=self.ai_review_enabled)
+            result = self._fallback_analysis(diff_content)
+            if self.ai_review_enabled:
+                # Review was wanted and none ran. No tier is known, so no
+                # requested count is claimed: coverage carries none.
+                result.multi_model_review = {
+                    "reviews": [], "models_used": 0, "models_failed": 0,
+                    "models_attempted": 0, "reason": "diff could not be parsed",
+                }
+                result.review_coverage = {
+                    "attempted": 0, "succeeded": 0, "failed": 0,
+                    "complete": False, "failures": [],
+                }
+            return self._attach_skipped(result, review_wanted=self.ai_review_enabled)
 
         files = []
         total_added = 0
@@ -922,7 +933,10 @@ class DiffAnalyzer:
             # review loss, and it used to leave review_coverage at the
             # dataclass default -- attempted 0, complete True -- so it read as
             # a clean, fully covered review. Zero attempts is not coverage.
-            wanted = self.TIER_MODEL_COUNT.get(preliminary_tier, 1) if self.ai_enabled else 0
+            # What the run wanted, from the switch and the effective tier, not
+            # from whether a provider was usable: no usable provider is the
+            # case where reviews were wanted and none ran.
+            wanted = models_needed if self.ai_review_enabled else 0
             result.multi_model_review = {
                 "reviews": [],
                 "models_used": 0,
@@ -931,7 +945,7 @@ class DiffAnalyzer:
                 "models_attempted": 0,
                 "tier": preliminary_tier,
                 "reason": (
-                    "L0 tier - rules-based only" if preliminary_tier == "L0"
+                    "L0 tier - rules-based only" if models_needed == 0
                     else AI_REVIEW_DISABLED_REASON if not self.ai_review_enabled
                     else "No AI providers configured"
                 ),
@@ -939,12 +953,8 @@ class DiffAnalyzer:
             result.models_used = 0
             result.review_coverage = self._review_coverage([], wanted)
             # After the coverage above, so the skipped count is added to it
-            # rather than overwritten by it. `wanted` cannot tell the two
-            # zero cases apart (it is 0 whenever no provider is usable), so
-            # ask the switch and the effective tier (override included).
-            self._attach_skipped(
-                result, review_wanted=self.ai_review_enabled and models_needed > 0,
-            )
+            # rather than overwritten by it.
+            self._attach_skipped(result, review_wanted=wanted > 0)
             result.consensus_risk = ""
             result.agreement_score = 0.0
 
