@@ -1,9 +1,10 @@
 """The bundle's sanitization block says what ran, per stage, for each mode.
 
 These drive main() with the real PIIShieldClient built from the action
-inputs. Only the engine call itself (_redact) is replaced, because the
-pii-shield-wasi package is not a test dependency; everything between the
-inputs and the saved bundle is the shipped code.
+inputs, the real BundleGenerator, and check every saved bundle with both
+the Action's verifier and the kernel's. Only the engine call itself
+(_redact) is replaced, so each case is deterministic; everything between
+the inputs and the saved bundle is the shipped code.
 """
 import json
 import os
@@ -16,11 +17,15 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from guardspine_kernel.verify import verify_bundle
+
 from entrypoint import main
+from src.bundle_generator import verify_bundle_chain
 from src.pii_shield import PIIShieldClient
 from tests.test_entrypoint_pii_shield import _make_env, _make_stubs
 
 TOKEN = "[HIDDEN:abc123]"
+EMAIL = "jane.doe@example.com"
 
 
 def _engine_hides(word):
@@ -33,20 +38,45 @@ def _engine_fails(self, text):
     raise RuntimeError("engine down")
 
 
-def _run(engine, **inputs):
-    """Run main() once; return (exit code, saved bundle or None)."""
+def _fails_for(purpose):
+    """sanitize_json_document that raises for one stage, runs for the rest."""
+    real = PIIShieldClient.sanitize_json_document
+
+    def sanitize(self, document, **kw):
+        if kw.get("purpose") == purpose:
+            raise RuntimeError("engine down")
+        return real(self, document, **kw)
+    return patch.object(PIIShieldClient, "sanitize_json_document", sanitize)
+
+
+def _run(engine, findings=(), extra=(), **inputs):
+    """Run main() once; return (exit code, saved bundle or None).
+
+    A saved bundle must verify, with the Action's verifier and the kernel's.
+    """
     StubAnalyzer, StubClassifier, packet, raw_diff = _make_stubs()
+    if findings:
+        StubClassifier.classify = lambda self, analysis: {
+            "risk_tier": "L0", "risk_drivers": [], "findings": list(findings),
+            "scores": {}, "rationale": "ok"}
     with tempfile.TemporaryDirectory() as tmp:
         workspace = Path(tmp)
         event_path = workspace / "event.json"
         event_path.write_text(json.dumps({"pull_request": {"number": 2}}), encoding="utf-8")
+        pr = MagicMock(number=2, title=f"Fix login for {EMAIL}", state="open",
+                       mergeable=True, created_at=None)
+        pr.user.login = "alice"
+        pr.base.ref, pr.head.ref = "main", "feature"
+        pr.base.sha, pr.head.sha = "b" * 40, "abc1234"
         gh = MagicMock()
-        gh.get_repo.return_value.get_pull.return_value = MagicMock(
-            number=2, title="PR", state="open", mergeable=True)
-        env = _make_env(workspace, event_path, INPUT_GENERATE_BUNDLE="true",
-                        INPUT_PII_SHIELD_SANITIZE_SARIF="false", **inputs)
-        # No endpoint anywhere: the case the inputs documentation is about.
-        env["INPUT_PII_SHIELD_ENDPOINT"] = ""
+        gh.get_repo.return_value.get_pull.return_value = pr
+        env = _make_env(workspace, event_path, **{
+            "INPUT_GENERATE_BUNDLE": "true",
+            "INPUT_PII_SHIELD_SANITIZE_SARIF": "false",
+            # No endpoint anywhere: the case the inputs documentation is about.
+            "INPUT_PII_SHIELD_ENDPOINT": "",
+            **inputs,
+        })
         with patch.dict(os.environ, env, clear=False), \
              patch.object(PIIShieldClient, "_redact", engine), \
              patch("entrypoint.Github", return_value=gh), \
@@ -55,14 +85,23 @@ def _run(engine, **inputs):
              patch("entrypoint.RiskClassifier", StubClassifier), \
              patch("entrypoint.DecisionEngine") as mock_engine, \
              patch("entrypoint.render_decision_card", return_value="card"), \
-             patch("entrypoint.BundleGenerator") as mock_gen:
+             patch("entrypoint.collect_human_approvals", return_value=([], "none")):
             mock_engine.return_value.decide.return_value = packet
-            mock_gen.return_value.create_bundle.return_value = {
-                "bundle_id": "b1", "analysis_snapshot": {}}
-            with pytest.raises(SystemExit) as ctx:
-                main()
+            for p in extra:
+                p.start()
+            try:
+                with pytest.raises(SystemExit) as ctx:
+                    main()
+            finally:
+                for p in extra:
+                    p.stop()
         saved = list((workspace / ".guardspine" / "bundles").glob("*.json"))
         bundle = json.loads(saved[0].read_text(encoding="utf-8")) if saved else None
+        if bundle is not None:
+            ok, message = verify_bundle_chain(bundle)
+            assert ok, message
+            kernel = verify_bundle(bundle)
+            assert kernel["valid"], kernel["errors"][:3]
         return ctx.value.code, bundle
 
 
@@ -116,6 +155,35 @@ def test_auto_mode_engine_failure_fail_closed_stops_before_any_bundle():
                         INPUT_PII_SHIELD_FAIL_CLOSED="true")
     assert code == 1
     assert bundle is None
+
+
+def test_a_bundle_the_engine_redacted_still_verifies():
+    """Redacting the finished bundle changes event content; the saved chain
+    must cover the redacted content. The real engine has also been seen
+    hiding an event_type, which is structure, not diff content."""
+    def engine(self, text):
+        return text.replace(EMAIL, TOKEN).replace("pr_submitted", TOKEN)
+    code, bundle = _run(engine, INPUT_PII_SHIELD_MODE="auto")
+    assert code == 0
+    first = bundle["events"][0]
+    assert first["data"]["title"] == f"Fix login for {TOKEN}"
+    assert first["event_type"] == "pr_submitted"
+    assert EMAIL not in json.dumps(bundle)
+    assert bundle["sanitization"]["stages"]["evidence_bundle"]["text_changed"] is True
+
+
+def test_a_bundle_stage_failure_fail_open_still_verifies():
+    """The analysis event hashes a snapshot of the summary; marking the bundle
+    stage failed afterwards must not change what was hashed."""
+    code, bundle = _run(_engine_hides(EMAIL), extra=[_fails_for("evidence_bundle")],
+                        INPUT_PII_SHIELD_MODE="auto", INPUT_PII_SHIELD_FAIL_CLOSED="false")
+    assert code == 0
+    block = bundle["sanitization"]
+    assert block["status"] == "failed_open"
+    assert block["stages"]["evidence_bundle"] == {
+        "mode": "none", "provider": "none", "text_changed": False}
+    analysis_event = bundle["events"][1]["data"]["sanitization"]
+    assert "evidence_bundle" not in analysis_event["stages"]
 
 
 @pytest.mark.parametrize("fail_closed", ["true", "false"])

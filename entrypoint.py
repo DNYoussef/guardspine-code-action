@@ -9,6 +9,7 @@ GuardSpine CodeGuard GitHub Action Entrypoint
 Analyzes PR diffs, evaluates risk, and generates evidence bundles.
 """
 
+import copy
 import json
 import os
 import sys
@@ -771,7 +772,7 @@ def main():
             pii_shield_result.to_sensitive_zones(),
         )
         if sanitization_summary:
-            analysis["sanitization"] = dict(sanitization_summary)
+            analysis["sanitization"] = copy.deepcopy(sanitization_summary)
     else:
         analysis["pii_shield"] = {"enabled": False}
     print(f"Files changed: {analysis['files_changed']}")
@@ -952,7 +953,7 @@ def main():
             f"approvals:{approval_ids}" if approval_ids else "",
         ) if part)
         if sanitization_summary:
-            analysis["sanitization"] = dict(sanitization_summary)
+            analysis["sanitization"] = copy.deepcopy(sanitization_summary)
         bundle = generator.create_bundle(
             pr=pr,
             analysis=analysis,
@@ -967,11 +968,6 @@ def main():
             human_review={"status": human_review_status, "analyzed_head": analyzed_head},
         )
 
-        if sanitization_summary:
-            bundle["sanitization"] = dict(sanitization_summary)
-            if isinstance(bundle.get("analysis_snapshot"), dict):
-                bundle["analysis_snapshot"]["sanitization"] = dict(sanitization_summary)
-
         if pii_shield_enabled and pii_shield_sanitize_bundle:
             try:
                 unsanitized_bundle = bundle
@@ -980,6 +976,7 @@ def main():
                     purpose="evidence_bundle",
                 )
                 _restore_approval_records(bundle, unsanitized_bundle)
+                _restore_redaction_records(bundle, unsanitized_bundle)
                 sanitization_summary = _record_sanitization_stage(
                     sanitization_summary,
                     "evidence_bundle",
@@ -999,20 +996,19 @@ def main():
                     sys.exit(1)
                 _mark_failed_open(sanitization_summary, "evidence_bundle")
 
-        # The block above was copied before the bundle stage ran, and that
-        # stage ran the engine over the block itself. Restamp it so the saved
-        # bundle carries the summary as recorded, including the bundle stage.
-        # SARIF runs after the bundle is saved, so a SARIF failure is in the
-        # log only.
+        # The final summary for every stage so far. SARIF runs after the
+        # bundle is saved, so a SARIF failure is in the log only.
+        # The analysis event keeps its own snapshot, taken when it was built.
         if sanitization_summary:
-            bundle["sanitization"] = dict(sanitization_summary)
+            bundle["sanitization"] = copy.deepcopy(sanitization_summary)
             if isinstance(bundle.get("analysis_snapshot"), dict):
-                bundle["analysis_snapshot"]["sanitization"] = dict(sanitization_summary)
+                bundle["analysis_snapshot"]["sanitization"] = copy.deepcopy(sanitization_summary)
 
         # The bundle was mutated after create_bundle stamped it (sanitization +
-        # optional PII redaction above); re-seal so bundle_hash matches the FINAL
-        # saved bytes -- and RE-SIGN with the same key so a signed artifact stays
-        # signed (seal_bundle refuses to silently drop a signature).
+        # optional PII redaction above); re-seal so the event chain, items,
+        # proof and bundle_hash match the FINAL saved bytes -- and RE-SIGN with
+        # the same key so a signed artifact stays signed (seal_bundle refuses
+        # to silently drop a signature).
         generator.seal_bundle(bundle, attestation_key=attestation_key, attestation_key_id=attestation_key_id)
 
         # Save bundle
@@ -1304,6 +1300,29 @@ def _restore_approval_records(sanitized: dict, original: dict) -> None:
         for index, record in enumerate(original.get(key) or []):
             if event_of(record).get("event_type") == "approval_granted":
                 sanitized[key][index] = record
+
+
+def _restore_redaction_records(sanitized: dict, original: dict) -> None:
+    """Put back what the Action wrote about itself after PII sanitization.
+
+    The engine reads the whole bundle as text, so it can hide parts of the
+    redaction attestation (the engine name, the salt) and of the event
+    structure (an event_type such as "pr_submitted"). None of these fields
+    hold diff content.
+    """
+    meta = ("pii_shield", "sanitization")
+    pairs = [
+        (sanitized, original, meta),
+        (sanitized.get("analysis_snapshot"), original.get("analysis_snapshot"), meta),
+    ]
+    for s, o in zip(sanitized.get("events") or [], original.get("events") or []):
+        pairs.append((s, o, ("event_type", "timestamp")))
+        pairs.append((s.get("data"), o.get("data"), meta))
+    for container, source, keys in pairs:
+        if isinstance(container, dict) and isinstance(source, dict):
+            for key in keys:
+                if key in source:
+                    container[key] = source[key]
 
 
 def collect_human_approvals(
