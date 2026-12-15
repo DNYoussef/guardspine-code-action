@@ -79,7 +79,17 @@ def test_every_field_the_readme_says_is_preserved_is_preserved():
         assert _is_hash_field(name.replace("*", "x")), name
 
 
+_SIGNED_NEEDS_KEY = re.compile(
+    r"signed bundle passes the kernel's `verify_bundle` only when the caller "
+    r"supplies the matching public key")
+
+
 def test_verification_note_says_signed_bundles_need_the_public_key():
+    """The direction matters: verified only WITH the key, never without."""
     note = next(line for line in README.splitlines() if "verify_bundle_chain" in line
                 and "rebuilds" in line)
-    assert "signed bundle" in note and "public key" in note
+    assert _SIGNED_NEEDS_KEY.search(note), note
+    reversed_note = note.replace(
+        "only when the caller supplies the matching public key",
+        "without the caller supplying a public key")
+    assert not _SIGNED_NEEDS_KEY.search(reversed_note)
