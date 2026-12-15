@@ -88,12 +88,23 @@ _DEFAULT_POLICY = {
 }
 
 
+PROFILE_NAMES = frozenset({"standard", "strict", "advisory"})
+
+
 def load_policy(name_or_path: str = "standard") -> dict[str, Any]:
-    """Load a policy profile by name or file path."""
-    path = Path(name_or_path)
-    if not path.exists():
+    """Load a shipped profile by name, or a policy file by absolute path.
+
+    Built-in profiles always load the shipped files. Any other value must be
+    an absolute path to a file, so the result never depends on the working
+    directory.
+    """
+    if name_or_path in PROFILE_NAMES:
         path = _PROFILES_DIR / f"{name_or_path}.yaml"
-    if not path.exists():
+    elif Path(name_or_path).is_absolute():
+        path = Path(name_or_path)
+    else:
+        path = None
+    if path is None or not path.is_file():
         raise FileNotFoundError(f"Decision policy not found: {name_or_path}")
     with open(path, "r", encoding="utf-8") as f:
         policy = yaml.safe_load(f) or _DEFAULT_POLICY
