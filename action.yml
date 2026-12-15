@@ -198,7 +198,7 @@ outputs:
 
 runs:
   using: 'docker'
-  image: 'Dockerfile'
+  image: 'docker://ghcr.io/dnyoussef/guardspine-code-action@sha256:87c5d4193b405b0fde243c55a04813dcd2e65a194c12f9ad24e905e6ea6a1554'
   env:
     INPUT_RISK_THRESHOLD: ${{ inputs.risk_threshold }}
     INPUT_RUBRIC: ${{ inputs.rubric }}
