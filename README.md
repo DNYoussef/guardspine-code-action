@@ -836,7 +836,7 @@ GuardSpine Code extracts these fields before sanitization and puts them back aft
 - any field whose name ends in `_hash` (`content_hash`, `chain_hash`, `root_hash`, `diff_hash`, ...)
 - `signature_value`, `public_key_id`, `final_hash`
 
-Other values can be redacted too, including identifiers such as an event's `actor`. In an evidence bundle, the bundle's id and creation time, each event's type and timestamp, and the bounded fields of the bundle's own redaction metadata (mode, provider, status, counts, hashes, stage names, engine version and the configured `pii_shield_salt_fingerprint`, but not engine error messages) are put back after sanitization, and the event hashes, items, proof and seal are rebuilt, so the bundle still verifies.
+Other values can be redacted too, including identifiers such as an event's `actor`. In an evidence bundle, the bundle's id and creation time, each event's type and timestamp, and the bounded fields of the bundle's own redaction metadata (mode, provider, status, counts, hashes, stage names, engine version and the configured `pii_shield_salt_fingerprint`, but not engine error messages) are put back after sanitization, and the event hashes, items, proof and seal are rebuilt, so the bundle still verifies. The repository name in `context.repository` is put back too, from the runner's `GITHUB_REPOSITORY`, so a redacted bundle can still be matched to its project; the same name anywhere else in the bundle (a PR title, for example) stays redacted.
 
 ### Use One Salt Value Across Services
 

@@ -1304,14 +1304,22 @@ def _restore_approval_records(sanitized: dict, original: dict) -> None:
 
 # What _restore_redaction_records puts back after the bundle stage. Each field
 # is written by this Action from a constant, an enum, a counter, a hash, a
-# stage name, the engine's package version or the configured
-# pii_shield_salt_fingerprint -- never from diff text or an exception message.
-# Anything not listed (engine_error, the event actor, titles) keeps whatever
-# the bundle stage made of it.
+# stage name, the engine's package version, the configured
+# pii_shield_salt_fingerprint or the runner's GITHUB_REPOSITORY -- never from
+# diff text, a PR title or body, or an exception message. Anything not listed
+# (engine_error, the event actor, titles, branch names, file paths) keeps
+# whatever the bundle stage made of it.
 _RESTORED_FIELDS = {
     # bundle_id is a uuid5 of repository/PR/commit; created_at is the run's
     # clock. The real engine has been seen hiding created_at.
     "bundle": ("bundle_id", "created_at"),
+    # context.repository is GITHUB_REPOSITORY, set by the runner to the
+    # repository the workflow runs in (the base repository for a fork's pull
+    # request). The GuardSpine backend files a bundle under a project only when
+    # this names the project's repository, and the engine hides most owner/name
+    # strings, so a redacted bundle could not be filed at all. Only this key of
+    # context comes back; the branch names beside it stay as redacted.
+    "context": ("repository",),
     "event": ("event_type", "timestamp"),
     "sanitization": (
         "engine_name", "engine_version", "method", "token_format", "salt_fingerprint",
@@ -1340,8 +1348,9 @@ def _restore_redaction_records(sanitized: dict, original: dict) -> None:
 
     The engine reads the whole bundle as text, so it can hide parts of the
     redaction attestation (the engine name, the salt) and of the event
-    structure (an event_type such as "pr_submitted"). Only the bounded fields
-    in _RESTORED_FIELDS come back.
+    structure (an event_type such as "pr_submitted"). It also hides most
+    repository names, which the backend needs readable to file the bundle.
+    Only the bounded fields in _RESTORED_FIELDS come back.
     """
     def blocks(bundle):
         events = bundle.get("events") or []
@@ -1349,6 +1358,7 @@ def _restore_redaction_records(sanitized: dict, original: dict) -> None:
                 *(e.get("data") or {} for e in events)]
 
     _restore_fields(sanitized, original, "bundle")
+    _restore_fields(sanitized.get("context"), original.get("context"), "context")
     for s, o in zip(sanitized.get("events") or [], original.get("events") or []):
         _restore_fields(s, o, "event")
     for s, o in zip(blocks(sanitized), blocks(original)):
