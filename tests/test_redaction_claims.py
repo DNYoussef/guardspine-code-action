@@ -50,3 +50,10 @@ def test_salt_fingerprint_input_says_it_keys_the_tokens():
     match = re.search(r"pii_shield_salt_fingerprint:\s*\n\s*description:\s*'([^']*)'", ACTION)
     assert match
     assert match.group(1).startswith("Key for the deterministic")
+
+
+def test_fail_open_is_documented_as_unredacted_and_recorded():
+    row = re.search(r"(?m)^\| `pii_shield_fail_closed` .*$", README)
+    assert row and "unredacted" in row.group(0) and "failed_open" in row.group(0)
+    match = re.search(r"pii_shield_fail_closed:\s*\n\s*description:\s*'([^']*)'", ACTION)
+    assert match and "failed_open" in match.group(1)

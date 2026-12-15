@@ -110,7 +110,7 @@ inputs:
     required: false
     default: '5'
   pii_shield_fail_closed:
-    description: 'Fail workflow if PII-Shield redaction errors occur (recommended: true for production)'
+    description: 'Fail workflow if PII-Shield redaction errors occur (recommended: true for production). With false the run continues with the text unredacted and the bundle records status failed_open'
     required: false
     default: 'true'
   pii_shield_salt_fingerprint:

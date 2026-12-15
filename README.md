@@ -821,7 +821,7 @@ required, and nothing being sanitized leaves the runner.
 | `pii_shield_api_key` | `""` | Deprecated, ignored. There is no endpoint to authenticate to |
 | `pii_shield_timeout` | `5` | Deprecated, ignored. There is no HTTP request to time out |
 | `pii_shield_salt_fingerprint` | `sha256:00000000` | Key for the deterministic `[HIDDEN:...]` tokens; recorded in the bundle's `sanitization` block |
-| `pii_shield_fail_closed` | `true` | Fail the action if sanitization errors occur |
+| `pii_shield_fail_closed` | `true` | Fail the action if sanitization errors occur. With `false` the run continues with the text unredacted, and the bundle records `method: none`, `status: failed_open` |
 | `pii_shield_sanitize_comments` | `true` | Sanitize PR comments before posting |
 | `pii_shield_sanitize_bundle` | `true` | Sanitize evidence bundles before writing |
 | `pii_shield_sanitize_sarif` | `true` | Sanitize SARIF output before upload |
