@@ -186,6 +186,34 @@ def test_a_bundle_stage_failure_fail_open_still_verifies():
     assert "evidence_bundle" not in analysis_event["stages"]
 
 
+def _sarif_run(extra=(), **inputs):
+    doc = {"runs": [{"results": [{"message": {"text": f"owner {EMAIL}"}}]}]}
+    return _run(
+        _engine_hides(EMAIL),
+        findings=[{"rule_id": "r1", "severity": "high", "message": "m"}],
+        extra=[patch("entrypoint.SARIFExporter", **{"return_value.export.return_value": doc}),
+               patch("entrypoint.is_policy_finding", return_value=True), *extra],
+        INPUT_PII_SHIELD_MODE="auto", INPUT_UPLOAD_SARIF="true",
+        INPUT_PII_SHIELD_SANITIZE_SARIF="true", **inputs)
+
+
+def test_the_sarif_stage_is_in_the_saved_bundle():
+    code, bundle = _sarif_run()
+    assert code == 0
+    assert bundle["sanitization"]["stages"]["sarif"] == {
+        "mode": "wasm-local", "provider": "pii-shield-wasi", "text_changed": True}
+    assert bundle["analysis_snapshot"]["sanitization"]["stages"]["sarif"]["text_changed"] is True
+
+
+def test_a_sarif_failure_fail_open_is_in_the_saved_bundle():
+    code, bundle = _sarif_run(extra=[_fails_for("sarif")], INPUT_PII_SHIELD_FAIL_CLOSED="false")
+    assert code == 0
+    block = bundle["sanitization"]
+    assert block["stages"]["sarif"] == {"mode": "none", "provider": "none", "text_changed": False}
+    assert block["method"] == "none"
+    assert block["status"] == "failed_open"
+
+
 @pytest.mark.parametrize("fail_closed", ["true", "false"])
 def test_local_mode_with_the_shield_on_stops_before_any_bundle(fail_closed):
     """local performs no redaction, so it must never reach a bundle that

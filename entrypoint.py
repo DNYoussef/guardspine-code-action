@@ -911,6 +911,51 @@ def main():
             print("::warning::Ensure workflow has 'permissions: pull-requests: write'")
         print("::endgroup::")
 
+    # SARIF before the bundle: its redaction outcome belongs in the bundle's
+    # sanitization block, which is final once the bundle is sealed.
+    # The SAME predicate the exporter uses. Gating on `findings` meant an
+    # availability-only set still generated a SARIF document that the
+    # exporter then emptied, uploading zero results with
+    # executionSuccessful true -- how code scanning is told to close
+    # existing alerts. A reviewer outage must not close a customer's alerts.
+    sarif_findings = [f for f in findings if is_policy_finding(f)]
+    if upload_sarif and sarif_findings:
+        print("::group::Generating SARIF report")
+        exporter = SARIFExporter()
+        sarif = exporter.export(findings, github_repository, github_sha)
+        if pii_shield_enabled and pii_shield_sanitize_sarif:
+            try:
+                sarif, sarif_result = pii_client.sanitize_json_document(
+                    sarif,
+                    purpose="sarif",
+                )
+                sanitization_summary = _record_sanitization_stage(
+                    sanitization_summary,
+                    "sarif",
+                    sarif_result,
+                )
+                if sarif_result.changed:
+                    print(
+                        f"::notice::PII-Shield redacted {sarif_result.redaction_count} "
+                        f"match(es) in SARIF output"
+                    )
+            except PIIShieldError as exc:
+                print(f"::error::PII-Shield failed while sanitizing SARIF output: {exc}")
+                sys.exit(1)
+            except Exception as exc:
+                print(f"::warning::PII-Shield error in SARIF sanitization: {exc}")
+                if pii_shield_fail_closed:
+                    sys.exit(1)
+                _mark_failed_open(sanitization_summary, "sarif")
+        sarif_path = Path(get_env("GITHUB_WORKSPACE", ".")) / "guardspine-results.sarif"
+
+        with open(sarif_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(sarif, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+
+        print(f"SARIF saved: {sarif_path}")
+        print("::endgroup::")
+
     # Generate evidence bundle
     bundle_path = None
     if generate_bundle:
@@ -996,8 +1041,7 @@ def main():
                     sys.exit(1)
                 _mark_failed_open(sanitization_summary, "evidence_bundle")
 
-        # The final summary for every stage so far. SARIF runs after the
-        # bundle is saved, so a SARIF failure is in the log only.
+        # Every stage has run (SARIF included), so this is the final summary.
         # The analysis event keeps its own snapshot, taken when it was built.
         if sanitization_summary:
             bundle["sanitization"] = copy.deepcopy(sanitization_summary)
@@ -1058,50 +1102,6 @@ def main():
 
         # Upload as artifact
         print(f"::notice::Evidence bundle generated: {relative_bundle}")
-
-    # Upload SARIF if requested
-    # The SAME predicate the exporter uses. Gating on `findings` meant an
-    # availability-only set still generated a SARIF document that the
-    # exporter then emptied, uploading zero results with
-    # executionSuccessful true -- how code scanning is told to close
-    # existing alerts. A reviewer outage must not close a customer's alerts.
-    sarif_findings = [f for f in findings if is_policy_finding(f)]
-    if upload_sarif and sarif_findings:
-        print("::group::Generating SARIF report")
-        exporter = SARIFExporter()
-        sarif = exporter.export(findings, github_repository, github_sha)
-        if pii_shield_enabled and pii_shield_sanitize_sarif:
-            try:
-                sarif, sarif_result = pii_client.sanitize_json_document(
-                    sarif,
-                    purpose="sarif",
-                )
-                sanitization_summary = _record_sanitization_stage(
-                    sanitization_summary,
-                    "sarif",
-                    sarif_result,
-                )
-                if sarif_result.changed:
-                    print(
-                        f"::notice::PII-Shield redacted {sarif_result.redaction_count} "
-                        f"match(es) in SARIF output"
-                    )
-            except PIIShieldError as exc:
-                print(f"::error::PII-Shield failed while sanitizing SARIF output: {exc}")
-                sys.exit(1)
-            except Exception as exc:
-                print(f"::warning::PII-Shield error in SARIF sanitization: {exc}")
-                if pii_shield_fail_closed:
-                    sys.exit(1)
-                _mark_failed_open(sanitization_summary, "sarif")
-        sarif_path = Path(get_env("GITHUB_WORKSPACE", ".")) / "guardspine-results.sarif"
-
-        with open(sarif_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(sarif, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-
-        print(f"SARIF saved: {sarif_path}")
-        print("::endgroup::")
 
     # Sync approval record to GuardSpine backend (triggers Slack + escalation)
     if guardspine_api_url and guardspine_api_key and generate_bundle and bundle_path:
