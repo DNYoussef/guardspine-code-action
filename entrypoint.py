@@ -1346,8 +1346,8 @@ def _restore_fields(target: Any, source: Any, kind: str) -> None:
 def _restore_redaction_records(sanitized: dict, original: dict) -> None:
     """Put back what the Action wrote about itself after PII sanitization.
 
-    The engine reads the whole bundle as text, so it can hide parts of the
-    redaction attestation (the engine name, the salt) and of the event
+    The engine reads every string value of the bundle, so it can hide parts
+    of the redaction attestation (the engine name, the salt) and of the event
     structure (an event_type such as "pr_submitted"). It also hides most
     repository names, which the backend needs readable to file the bundle.
     Only the bounded fields in _RESTORED_FIELDS come back.

@@ -92,7 +92,7 @@ inputs:
     required: false
     default: 'false'
   pii_shield_enabled:
-    description: 'Enable PII-Shield preprocessing for AI review input'
+    description: 'Enable PII-Shield redaction of the AI review input, the PR comment, SARIF and the evidence bundle (the last three can each be turned off below). Text reaches the engine one line at a time'
     required: false
     default: 'false'
   pii_shield_mode:
@@ -110,7 +110,7 @@ inputs:
     required: false
     default: '5'
   pii_shield_fail_closed:
-    description: 'Fail workflow if PII-Shield redaction errors occur (recommended: true for production). With false, a stage the engine could not redact continues unredacted and the bundle records status failed_open; in mode remote an engine exception still fails the run'
+    description: 'Fail workflow if PII-Shield redaction errors occur, including an engine answer that changes the number of lines (recommended: true for production). With false, a stage the engine could not redact continues unredacted and the bundle records status failed_open; in mode remote an engine exception still fails the run'
     required: false
     default: 'true'
   pii_shield_salt_fingerprint:

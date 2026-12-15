@@ -163,12 +163,19 @@ def test_a_bundle_the_engine_redacted_still_verifies():
     """Redacting the finished bundle changes event content; the saved chain
     must cover the redacted content. The real engine has also been seen
     hiding an event_type, which is structure, not diff content."""
+    hid = []
+
     def engine(self, text):
-        hidden = text.replace(EMAIL, TOKEN).replace("pr_submitted", TOKEN)
-        return re.sub(r'"created_at": "[^"]+"', f'"created_at": "{TOKEN}"', hidden)
+        # The engine is handed one string value at a time, so a timestamp
+        # arrives as the bare value.
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\S+", text) or text == "pr_submitted":
+            hid.append(text)
+            return TOKEN
+        return text.replace(EMAIL, TOKEN)
     code, bundle = _run(engine, INPUT_PII_SHIELD_MODE="auto")
     assert code == 0
-    assert TOKEN not in bundle["created_at"]
+    # Hidden by the engine, then put back.
+    assert bundle["created_at"] in hid and "pr_submitted" in hid
     first = bundle["events"][0]
     assert first["data"]["title"] == f"Fix login for {TOKEN}"
     assert first["event_type"] == "pr_submitted"
@@ -183,7 +190,7 @@ def test_an_engine_error_message_is_not_put_back_after_bundle_redaction():
     marker = "MARKER-7f3a"
 
     def engine(self, text):
-        if marker not in text:
+        if text == "x = 1":  # the diff's one content line
             raise RuntimeError(f"engine down near {marker}")
         return text.replace(marker, TOKEN)
     code, bundle = _run(engine, INPUT_PII_SHIELD_MODE="auto",

@@ -46,11 +46,8 @@ def test_failed_open_status_is_not_overwritten_by_a_later_stage():
 
 def test_json_fallback_reports_passthrough():
     client = PIIShieldClient(enabled=True, mode="auto", fail_closed=False)
-    fake = PIIShieldResult(sanitized_text="{not json", changed=True, redaction_count=2,
-                           redactions_by_type={"email": 2}, mode="wasm-local",
-                           provider="pii-shield-wasi", input_hash="sha256:a",
-                           output_hash="sha256:b")
-    with patch.object(client, "sanitize_text", return_value=fake):
+    # A value that comes back as two lines is an engine failure.
+    with patch.object(client, "_redact", side_effect=lambda text: text + "\n[HIDDEN:x]"):
         doc, result = client.sanitize_json_document({"a": "b"}, purpose="sarif")
     assert doc == {"a": "b"}
     assert result.provider == "passthrough"
