@@ -157,6 +157,10 @@ def _init_sanitization_summary(
         "input_hash": pii_result.input_hash,
         "output_hash": pii_result.output_hash,
         "applied_to": [],
+        # Per stage: which engine ran ("pii-shield-wasi", or "passthrough"
+        # / "none" when nothing redacted) and whether it changed the text.
+        # The summary fields above aggregate; this says what happened where.
+        "stages": {},
         "status": "none",
     }
 
@@ -174,6 +178,8 @@ def _mark_failed_open(summary: dict[str, Any] | None, stage: str) -> None:
         return
     if stage not in summary["applied_to"]:
         summary["applied_to"].append(stage)
+    # An exception path has no result: nothing ran and nothing changed.
+    summary["stages"].setdefault(stage, {"mode": "none", "provider": "none", "text_changed": False})
     summary["method"] = "none"
     summary["status"] = "failed_open"
 
@@ -188,6 +194,11 @@ def _record_sanitization_stage(
 
     if stage not in summary["applied_to"]:
         summary["applied_to"].append(stage)
+    summary["stages"][stage] = {
+        "mode": result.mode,
+        "provider": result.provider,
+        "text_changed": bool(result.changed),
+    }
 
     summary["redaction_count"] += int(max(result.redaction_count, 0))
     summary["redactions_by_type"] = _merge_redaction_counts(
@@ -988,11 +999,12 @@ def main():
                     sys.exit(1)
                 _mark_failed_open(sanitization_summary, "evidence_bundle")
 
-        # The block above was copied before the bundle stage ran; if that
-        # stage failed open, restamp the bundle so it says so.
+        # The block above was copied before the bundle stage ran, and that
+        # stage ran the engine over the block itself. Restamp it so the saved
+        # bundle carries the summary as recorded, including the bundle stage.
         # SARIF runs after the bundle is saved, so a SARIF failure is in the
         # log only.
-        if sanitization_summary and sanitization_summary["status"] == "failed_open":
+        if sanitization_summary:
             bundle["sanitization"] = dict(sanitization_summary)
             if isinstance(bundle.get("analysis_snapshot"), dict):
                 bundle["analysis_snapshot"]["sanitization"] = dict(sanitization_summary)
