@@ -1,0 +1,52 @@
+"""README and action.yml say what the redaction engine does, and no more.
+
+The engine table in the README was measured with pii-shield-wasi 2.1.1.
+These checks keep the user-facing claims tied to that table and to the
+inputs action.yml actually has.
+"""
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+README = (ROOT / "README.md").read_text(encoding="utf-8")
+ACTION = (ROOT / "action.yml").read_text(encoding="utf-8")
+
+
+def _section(text, heading):
+    """From heading to the next heading of the same or a higher level."""
+    level = len(heading) - len(heading.lstrip("#"))
+    start = text.index(heading)
+    nxt = re.search(rf"(?m)^#{{1,{level}}} ", text[start + len(heading):])
+    return text[start: start + len(heading) + (nxt.start() if nxt else len(text))]
+
+
+def test_readme_lists_what_the_engine_does_not_redact():
+    table = _section(README, "### What It Redacts")
+    for missed in ("Personal names", "Phone numbers", "Payment card numbers", "IPv4 addresses"):
+        assert missed in table, missed
+
+
+def test_readme_does_not_promise_blanket_secret_or_pii_removal():
+    for claim in (
+        "strip secrets and PII",
+        "prevents secrets in diffs from reaching",
+        "prevent secrets and personally identifiable information from leaking",
+        "strip secrets from AI prompts",
+    ):
+        assert claim not in README, claim
+
+
+def test_no_secret_salt_instruction_without_a_secret_salt_input():
+    """The engine is keyed by pii_shield_salt_fingerprint. Until action.yml
+    has a separate secret salt input, the README must not tell users to keep
+    a salt in a secret manager: there is nowhere to pass it."""
+    inputs = set(re.findall(r"(?m)^  (pii_shield_[a-z_]+):\s*$", ACTION))
+    assert "pii_shield_salt_fingerprint" in inputs
+    if "pii_shield_salt" not in inputs:
+        assert "secret manager" not in _section(README, "## PII-Shield Integration")
+
+
+def test_salt_fingerprint_input_says_it_keys_the_tokens():
+    match = re.search(r"pii_shield_salt_fingerprint:\s*\n\s*description:\s*'([^']*)'", ACTION)
+    assert match
+    assert match.group(1).startswith("Key for the deterministic")

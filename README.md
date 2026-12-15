@@ -57,7 +57,8 @@ jobs:
           openrouter_api_key: ${{ secrets.OPENROUTER_API_KEY }}
           ai_review: true   # opt-in: sends diff content to the provider above
           risk_threshold: L3
-          # PII-Shield: strip secrets from AI prompts & evidence bundles.
+          # PII-Shield: redact common secret formats and some personal data
+          # from AI prompts, comments and evidence bundles (see PII-Shield Integration).
           # Runs in-process via WASM -- no endpoint or API key needed.
           pii_shield_enabled: true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -583,6 +584,9 @@ steps:
 
 Bundles follow the [guardspine-spec](https://github.com/DNYoussef/guardspine-spec) v0.2.0/v0.2.1.
 When PII-Shield is enabled, bundles include a `sanitization` attestation block (v0.2.1).
+Its `stages` map records, for each stage, which engine ran and whether it changed the text;
+a stage that let text through unredacted (`pii_shield_fail_closed: false`) is recorded as
+`method: none`, `status: failed_open`.
 For backward compatibility, legacy `events` + `hash_chain` fields are still emitted:
 
 ```json
@@ -733,7 +737,7 @@ fi
 
 ## PII-Shield Integration
 
-GuardSpine Code integrates [PII-Shield](https://github.com/pii-shield/pii-shield) to prevent secrets and personally identifiable information from leaking into AI prompts, PR comments, and evidence bundles.
+GuardSpine Code integrates [PII-Shield](https://github.com/pii-shield/pii-shield) to redact secrets and some personal data from AI prompts, PR comments, evidence bundles and SARIF before they leave the runner. [What It Redacts](#what-it-redacts) lists what it catches and what it does not.
 
 ### Why PII-Shield Matters
 
@@ -746,16 +750,28 @@ Every AI code review sends diff content to language models. That diff might cont
 
 Without sanitization, these secrets get forwarded to whichever AI provider you have configured -- OpenRouter, Anthropic, OpenAI, or any other third party. Even with Ollama (local models), secrets persist in evidence bundles that may be stored for years and shared with auditors.
 
-PII-Shield solves this by detecting high-entropy strings using **Shannon entropy analysis** combined with **bigram frequency detection** (real secrets have different character distribution than code identifiers). Detected secrets are replaced with deterministic HMAC tokens (`[HIDDEN:a1b2c3]`) so the same secret always maps to the same token within a bundle -- preserving referential integrity without exposing the underlying value.
+PII-Shield reduces this by detecting high-entropy strings using **Shannon entropy analysis** combined with **bigram frequency detection** (real secrets have different character distribution than code identifiers). Detected secrets are replaced with deterministic HMAC tokens (`[HIDDEN:a1b2c3]`) so the same secret always maps to the same token within a bundle -- preserving referential integrity without exposing the underlying value.
 
 ### What PII-Shield Is
 
-[PII-Shield](https://github.com/pii-shield/pii-shield) is a Go-based Kubernetes sidecar created by [Ilya Ploskovitov](https://github.com/aragossa). It provides:
+[PII-Shield](https://github.com/pii-shield/pii-shield) is a Go project created by [Ilya Ploskovitov](https://github.com/aragossa). This Action runs its WebAssembly build, published as `pii-shield-wasi`, in-process on the runner:
 
-- **Entropy-based secret detection** -- no regex lists to maintain, catches novel secret formats
-- **Deterministic HMAC redaction** -- same input always produces same token (keyed by org-wide salt)
-- **Zero-config deployment** -- runs as a K8s sidecar or standalone HTTP service
-- **Sub-millisecond latency** -- Go implementation, no external dependencies
+- **Entropy-based secret detection** plus common secret and personal-data formats
+- **Deterministic tokens** -- the same value always produces the same `[HIDDEN:...]` token for a given `pii_shield_salt_fingerprint`
+- **No network** -- no endpoint, API key or sidecar
+
+### What It Redacts
+
+Measured with `pii-shield-wasi` 2.1.1, one sample per diff line:
+
+| Redacted | Not redacted |
+|----------|--------------|
+| GitHub tokens, AWS access keys, `sk_live_` style keys, JWTs | Personal names |
+| Password values in assignments | Phone numbers |
+| Email addresses | Payment card numbers, with or without spaces |
+| US Social Security numbers | IPv4 addresses |
+
+Treat anything in the right-hand column as sent as written. If a diff can carry it, keep `ai_review` off for that repository or remove the value from the diff.
 
 ### Where PII-Shield Runs in the Pipeline
 
@@ -804,7 +820,7 @@ required, and nothing being sanitized leaves the runner.
 | `pii_shield_endpoint` | `""` | Deprecated, ignored. Redaction is in-process; a value only produces a warning |
 | `pii_shield_api_key` | `""` | Deprecated, ignored. There is no endpoint to authenticate to |
 | `pii_shield_timeout` | `5` | Deprecated, ignored. There is no HTTP request to time out |
-| `pii_shield_salt_fingerprint` | `sha256:00000000` | Non-secret fingerprint identifying the HMAC salt |
+| `pii_shield_salt_fingerprint` | `sha256:00000000` | Key for the deterministic `[HIDDEN:...]` tokens; recorded in the bundle's `sanitization` block |
 | `pii_shield_fail_closed` | `true` | Fail the action if sanitization errors occur |
 | `pii_shield_sanitize_comments` | `true` | Sanitize PR comments before posting |
 | `pii_shield_sanitize_bundle` | `true` | Sanitize evidence bundles before writing |
@@ -822,11 +838,9 @@ GuardSpine Code solves this by automatically extracting hash fields before sanit
 
 This means PII-Shield focuses on actual secrets in content fields while leaving the cryptographic structure intact.
 
-### The PII_SALT Must Be Org-Wide
+### Use One Salt Value Across Services
 
-The HMAC salt used by PII-Shield **must be the same across all services** in your organization that produce or consume GuardSpine bundles. If codeguard-action, rlm-docsync, and adapter-webhook each use a different salt, the same secret will produce different `[HIDDEN:...]` tokens in each system -- breaking cross-bundle correlation and audit trail consistency.
-
-Store the salt in a shared secret manager (Vault, AWS Secrets Manager, K8s Secret) and reference it from all services.
+Tokens are keyed by `pii_shield_salt_fingerprint`, and the value **must be the same across all services** in your organization that produce or consume GuardSpine bundles. If codeguard-action, rlm-docsync, and adapter-webhook each use a different salt, the same secret will produce different `[HIDDEN:...]` tokens in each system -- breaking cross-bundle correlation and audit trail consistency.
 
 ---
 
@@ -870,10 +884,10 @@ A: The tier is based on file patterns, zone detection, and change size. You can 
 A: No. AI-generated findings are marked as opinions (non-provable). They can trigger `merge-with-conditions` to surface concerns for human review, but only provable deterministic findings can `block` a PR. This is enforced by the decision engine.
 
 **Q: Is my code sent anywhere?**
-A: Diffs are analyzed locally in the GitHub runner. AI features (optional) send diffs to your configured AI provider. Enable [PII-Shield](#pii-shield-integration) to automatically strip secrets and PII before anything leaves the runner.
+A: Diffs are analyzed locally in the GitHub runner. AI features (optional) send diffs to your configured AI provider. Enable [PII-Shield](#pii-shield-integration) to redact common secret formats and some personal data before diffs reach the provider; see [What It Redacts](#what-it-redacts).
 
 **Q: Do I need PII-Shield?**
-A: If you use AI review (OpenRouter, Anthropic, OpenAI), PII-Shield prevents secrets in diffs from reaching third-party APIs. If you only use Ollama (local), PII-Shield still sanitizes evidence bundles that may be stored long-term or shared with auditors. It is optional but strongly recommended for production.
+A: If you use AI review (OpenRouter, Anthropic, OpenAI), PII-Shield redacts the formats listed under [What It Redacts](#what-it-redacts) before diffs reach third-party APIs. If you only use Ollama (local), PII-Shield still sanitizes evidence bundles that may be stored long-term or shared with auditors. It is optional but strongly recommended for production.
 
 **Q: How long should I keep bundles?**
 A: SOC 2 typically requires 1 year, HIPAA 6 years, PCI-DSS varies. Consult your compliance team.

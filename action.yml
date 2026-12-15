@@ -114,7 +114,7 @@ inputs:
     required: false
     default: 'true'
   pii_shield_salt_fingerprint:
-    description: 'Non-secret salt fingerprint for deterministic redaction attestations (sha256:XXXXXXXX)'
+    description: 'Key for the deterministic [HIDDEN:...] redaction tokens, also recorded in the bundle sanitization block (sha256:XXXXXXXX). Use the same value in every service whose tokens must match'
     required: false
     default: 'sha256:00000000'
   pii_safe_regex_list:
