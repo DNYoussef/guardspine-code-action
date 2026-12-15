@@ -792,7 +792,7 @@ PR Diff (raw)
         +-- SARIF output (sanitized)
 ```
 
-The raw diff is **never** modified. PII-Shield operates on copies sent to AI models and external outputs. After redacting the evidence bundle, the Action rebuilds its event hashes, items and immutability proof from the redacted content and re-seals it (re-signing when `attestation_key` is set), so the saved bundle passes the Action's `verify_bundle_chain` and guardspine-kernel's `verify_bundle`. The chain covers the redacted content, not the original.
+The raw diff is **never** modified. PII-Shield operates on copies sent to AI models and external outputs. After redacting the evidence bundle, the Action rebuilds its event hashes, items and immutability proof from the redacted content and re-seals it (re-signing when `attestation_key` is set), so the saved bundle passes the integrity checks of the Action's `verify_bundle_chain` and guardspine-kernel's `verify_bundle`. A signed bundle passes the kernel's `verify_bundle` only when the caller supplies the matching public key (`public_keys`); `verify_bundle_chain` checks signatures only when given trusted keys or fingerprints. The chain covers the redacted content, not the original.
 
 ### PII-Shield Configuration
 
@@ -836,7 +836,7 @@ GuardSpine Code extracts these fields before sanitization and puts them back aft
 - any field whose name ends in `_hash` (`content_hash`, `chain_hash`, `root_hash`, `diff_hash`, ...)
 - `signature_value`, `public_key_id`, `final_hash`
 
-Other values can be redacted too, including identifiers such as an event's `actor`. In an evidence bundle the event type, timestamp and the bundle's own `pii_shield` and `sanitization` blocks are put back after sanitization, and the event hashes, items, proof and seal are rebuilt, so the bundle still verifies.
+Other values can be redacted too, including identifiers such as an event's `actor`. In an evidence bundle, the bundle's id and creation time, each event's type and timestamp, and the bounded fields of the bundle's own redaction metadata (mode, provider, status, counts, hashes, stage names, engine version and the configured `pii_shield_salt_fingerprint`, but not engine error messages) are put back after sanitization, and the event hashes, items, proof and seal are rebuilt, so the bundle still verifies.
 
 ### Use One Salt Value Across Services
 

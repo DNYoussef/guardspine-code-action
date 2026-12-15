@@ -77,3 +77,9 @@ def test_every_field_the_readme_says_is_preserved_is_preserved():
     assert names, "no preserved fields listed"
     for name in names:
         assert _is_hash_field(name.replace("*", "x")), name
+
+
+def test_verification_note_says_signed_bundles_need_the_public_key():
+    note = next(line for line in README.splitlines() if "verify_bundle_chain" in line
+                and "rebuilds" in line)
+    assert "signed bundle" in note and "public key" in note
