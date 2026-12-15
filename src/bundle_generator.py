@@ -176,6 +176,12 @@ class BundleGenerator:
                 "model_id": r.get("model_id", r.get("model_name", "")),
                 "prompt_hash": r.get("prompt_hash", ""),
                 "response_hash": r.get("response_hash", ""),
+                # Every sealed entry says whether the attempt failed, by the one
+                # shared definition (analyzer.review_failed).
+                "failed": review_failed(r),
+                # Concentrate entries also seal what was observed about serving.
+                **({"serving_host": r.get("serving_host", "not exposed")}
+                   if r.get("provider") == "concentrate" else {}),
             }
             for r in (mmr.get("reviews") or [])
             # review_failed, not `not r.get("error")`. This is the evidence
@@ -183,8 +189,10 @@ class BundleGenerator:
             # it was sealed here as completed review provenance while
             # models_failed counted it as failed. The bundle's own numbers
             # contradicted each other, in the artifact whose entire claim is
-            # that the record says what happened.
-            if not review_failed(r)
+            # that the record says what happened. A failed Concentrate attempt
+            # is sealed as well, with failed: true, so its identity is in the
+            # hash chain; other providers seal successes only.
+            if not review_failed(r) or r.get("provider") == "concentrate"
         ]
 
         # Event 2: Analysis Completed
@@ -203,6 +211,11 @@ class BundleGenerator:
                 "pii_shield": pii_shield,
                 "sanitization": sanitization,
                 "reviews_sealed": reviews_sealed,
+                # Every Concentrate attempt in every deliberation round, failures
+                # included. Present only when Concentrate ran, so bundles from
+                # other providers carry no Concentrate-specific fields.
+                **({"concentrate_attempts_sealed": list(mmr["concentrate_attempts"])}
+                   if mmr.get("concentrate_attempts") else {}),
             }
         )
         previous_hash = analysis_event.compute_hash(previous_hash)

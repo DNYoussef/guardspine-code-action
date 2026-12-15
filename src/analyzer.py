@@ -13,10 +13,13 @@ Architecture:
   L4: 3 models review + rubric evaluation + human approval required
 """
 
+import os
 import re
 import json
 import hashlib
 import concurrent.futures
+import math
+import threading
 from pathlib import Path
 from typing import Any, Optional
 from dataclasses import dataclass, field, fields as dataclass_fields
@@ -28,6 +31,45 @@ try:  # works both as a package (src.analyzer) and top-level (analyzer)
 except ImportError:  # pragma: no cover - import-path shim for test layout
     from secret_detector import detect as detect_secrets
 
+
+# Concentrate gateway (https://concentrate.ai). The endpoint is fixed so the key
+# and the diff can only go to the approved destination; there is no base-URL input.
+CONCENTRATE_BASE_URL = "https://api.concentrate.ai/v1"
+# Serving hosts a concentrate/<host>/<model> spec may pin. Zero-data-retention
+# hosts only; a model maker's own first-party host is deliberately absent.
+CONCENTRATE_HOSTS = ("deepinfra", "fireworks", "novita")
+# Reasoning models spend part of the budget thinking before they answer; at
+# 1000 tokens glm-5.3 truncated, at 4000 every probed model fit (2026-10-29).
+CONCENTRATE_MAX_TOKENS = 4000
+# Recorded when the gateway never reported which model served a call. The
+# requested spec is never written into this field in its place.
+NOT_REPORTED = "not reported"
+# Concentrate does not tell us which host served a call, only the model string.
+# The pinned host in model_name is what we ASKED for; this records what we SAW.
+NOT_EXPOSED = "not exposed"
+CONCENTRATE_MODEL_RE = re.compile(r"[A-Za-z0-9._:-]+")
+# Headers httpx and the SDK may set on a Concentrate request. Everything else is
+# dropped: the SDK merges OPENAI_CUSTOM_HEADERS, OPENAI_ORG_ID and
+# OPENAI_PROJECT_ID from the environment after auth, which could swap our key.
+# x-stainless-raw-response must survive: the SDK reads it back off the request to
+# decide whether with_raw_response returns the raw envelope.
+CONCENTRATE_PASS_HEADERS = ("accept", "accept-encoding", "connection", "user-agent",
+                            "x-stainless-raw-response")
+
+
+def _silence_sdk_debug_logging() -> None:
+    """Stop the OpenAI SDK and its HTTP stack from logging request or response
+    headers. With OPENAI_LOG=debug the SDK logs response headers (including
+    x-request-id) before any of our redaction runs, so a gateway that echoed the
+    key would write it to the job log. Called before the Concentrate client exists."""
+    import logging
+
+    os.environ.pop("OPENAI_LOG", None)
+    for name in ("openai", "httpx", "httpcore"):
+        lg = logging.getLogger(name)
+        lg.setLevel(logging.WARNING)
+        lg.handlers = [logging.NullHandler()]
+        lg.propagate = False
 
 AI_REVIEW_SCHEMA_VERSION = "codeguard.ai_review.v1"
 # Off is a choice, not a missing provider; the log, bundle and PR comment say which.
@@ -491,6 +533,7 @@ class DiffAnalyzer:
         model_2: str = None,  # Used for L2+
         model_3: str = None,  # Used for L3+
         ai_review: bool = True,  # Enable/disable AI review
+        concentrate_key: str = None,  # Concentrate gateway; models must be concentrate/<host>/<model>
     ):
         """
         Initialize analyzer with flexible multi-model configuration.
@@ -525,6 +568,16 @@ class DiffAnalyzer:
         self.ollama_host = ollama_host
         self.ollama_model = ollama_model or "llama3.3"
         self.ai_review_enabled = ai_review
+        self.concentrate_key = concentrate_key
+        # Test seam: an httpx transport for the Concentrate client. None in production.
+        self._concentrate_transport = None
+        self._concentrate_ledger: list[Optional[float]] = []
+        # Provenance of every Concentrate attempt in every round (deliberation keeps
+        # only final-round reviews; this keeps the ones that came before).
+        self._concentrate_attempts: list[dict] = []
+        self._concentrate_lock = threading.Lock()
+        # Configured models that cannot run, with the reason, so reduced coverage is visible.
+        self.models_skipped: list[dict] = []
 
         # Determine which provider to use and build model list
         self.models = []  # List of (provider, model_name) tuples
@@ -537,6 +590,13 @@ class DiffAnalyzer:
                 provider, model = self._parse_model_spec(model_spec)
                 if self._provider_available(provider):
                     self.models.append((provider, model))
+                elif provider == "concentrate":
+                    # Fork and Dependabot runs get no secrets. Skip loudly, never silently.
+                    self.models_skipped.append({
+                        "provider": "concentrate",
+                        "model": model,
+                        "reason": "no Concentrate key (fork and Dependabot runs receive no secrets)",
+                    })
         else:
             # Auto-configure based on available API keys
             # Priority: OpenRouter (most flexible) > Ollama (local) > Anthropic > OpenAI
@@ -569,7 +629,12 @@ class DiffAnalyzer:
           "claude-haiku-4-5-20251001" -> ("anthropic", "claude-haiku-4-5-20251001")
               when anthropic_key is set (direct API model IDs have no slash)
           "model" -> inferred provider based on available keys
+          "concentrate/<host>/<model>" -> ("concentrate", "<host>/<model>"), always,
+              whatever other keys are set; anything else under concentrate/ is an error
         """
+        if model_spec.startswith("concentrate/"):
+            return ("concentrate", self._parse_concentrate_pin(model_spec))
+
         if "/" in model_spec:
             # Model IDs with slashes are OpenRouter format (e.g. "anthropic/claude-sonnet-4.5").
             # Route through OpenRouter when available; fall back to direct API only if
@@ -603,8 +668,22 @@ class DiffAnalyzer:
         # Fallback to ollama for unknown models
         return ("ollama", model_spec)
 
+    @staticmethod
+    def _parse_concentrate_pin(model_spec: str) -> str:
+        """Validate concentrate/<host>/<model>; return "<host>/<model>" (the gateway's pin syntax)."""
+        parts = model_spec[len("concentrate/"):].split("/")
+        if (len(parts) != 2 or parts[0] not in CONCENTRATE_HOSTS
+                or not CONCENTRATE_MODEL_RE.fullmatch(parts[1])):
+            raise ValueError(
+                f"Invalid concentrate model spec {model_spec!r}: use concentrate/<host>/<model> "
+                f"with host one of {', '.join(CONCENTRATE_HOSTS)}"
+            )
+        return f"{parts[0]}/{parts[1]}"
+
     def _provider_available(self, provider: str) -> bool:
         """Check if a provider is configured and available."""
+        if provider == "concentrate":
+            return bool(self.concentrate_key)
         if provider == "openrouter":
             return bool(self.openrouter_key)
         elif provider == "ollama":
@@ -651,7 +730,21 @@ class DiffAnalyzer:
         try:
             patch = PatchSet(diff_content)
         except Exception as e:
-            return self._fallback_analysis(diff_content)
+            # No tier without a parsed diff: count review as wanted whenever it
+            # is switched on, so a skipped model is never hidden.
+            result = self._fallback_analysis(diff_content)
+            if self.ai_review_enabled:
+                # Review was wanted and none ran. No tier is known, so no
+                # requested count is claimed: coverage carries none.
+                result.multi_model_review = {
+                    "reviews": [], "models_used": 0, "models_failed": 0,
+                    "models_attempted": 0, "reason": "diff could not be parsed",
+                }
+                result.review_coverage = {
+                    "attempted": 0, "succeeded": 0, "failed": 0,
+                    "complete": False, "failures": [],
+                }
+            return self._attach_skipped(result, review_wanted=self.ai_review_enabled)
 
         files = []
         total_added = 0
@@ -789,6 +882,10 @@ class DiffAnalyzer:
 
         model_diff_content = ai_diff_content if ai_diff_content is not None else diff_content
 
+        with self._concentrate_lock:
+            self._concentrate_ledger = []
+            self._concentrate_attempts = []
+
         if models_needed > 0 and self.ai_enabled:
             if deliberate and models_needed >= 2:
                 multi_review = self._run_deliberation(
@@ -800,6 +897,16 @@ class DiffAnalyzer:
                     model_diff_content, sensitive_zones, rubric, models_needed,
                     use_rubric, rubric_packs=rubric_packs
                 )
+            if self.models_skipped:
+                multi_review["models_skipped"] = list(self.models_skipped)
+                coverage = dict(multi_review.get("review_coverage") or {})
+                coverage["skipped"] = len(self.models_skipped)
+                coverage["complete"] = False
+                multi_review["review_coverage"] = coverage
+            if any(p == "concentrate" for p, _ in self.models):
+                multi_review["concentrate_cost"] = self._concentrate_cost_summary()
+                with self._concentrate_lock:
+                    multi_review["concentrate_attempts"] = list(self._concentrate_attempts)
             result.multi_model_review = multi_review
 
             # Extract top-level outputs for entrypoint.py and eval harness
@@ -826,7 +933,10 @@ class DiffAnalyzer:
             # review loss, and it used to leave review_coverage at the
             # dataclass default -- attempted 0, complete True -- so it read as
             # a clean, fully covered review. Zero attempts is not coverage.
-            wanted = self.TIER_MODEL_COUNT.get(preliminary_tier, 1) if self.ai_enabled else 0
+            # What the run wanted, from the switch and the effective tier, not
+            # from whether a provider was usable: no usable provider is the
+            # case where reviews were wanted and none ran.
+            wanted = models_needed if self.ai_review_enabled else 0
             result.multi_model_review = {
                 "reviews": [],
                 "models_used": 0,
@@ -835,13 +945,16 @@ class DiffAnalyzer:
                 "models_attempted": 0,
                 "tier": preliminary_tier,
                 "reason": (
-                    "L0 tier - rules-based only" if preliminary_tier == "L0"
+                    "L0 tier - rules-based only" if models_needed == 0
                     else AI_REVIEW_DISABLED_REASON if not self.ai_review_enabled
                     else "No AI providers configured"
                 ),
             }
             result.models_used = 0
             result.review_coverage = self._review_coverage([], wanted)
+            # After the coverage above, so the skipped count is added to it
+            # rather than overwritten by it.
+            self._attach_skipped(result, review_wanted=wanted > 0)
             result.consensus_risk = ""
             result.agreement_score = 0.0
 
@@ -1045,12 +1158,13 @@ class DiffAnalyzer:
                 try:
                     reviews[idx] = future.result()
                 except Exception as e:
-                    reviews[idx] = self._fail_closed_review(
+                    reviews[idx] = self._note_attempt(self._with_serving_host(self._fail_closed_review(
                         "Provider review failed",
                         model_name=model,
                         provider=provider,
                         error=type(e).__name__,
-                    )
+                        **({"model_id": NOT_REPORTED} if provider == "concentrate" else {}),
+                    ), provider, {}), provider, 1)
         return [r for r in reviews if r is not None]
 
     def _parallel_crosscheck(
@@ -1078,26 +1192,31 @@ class DiffAnalyzer:
 
             for future in concurrent.futures.as_completed(future_to_idx):
                 idx, provider, model = future_to_idx[future]
+                meta: dict = {}
                 try:
                     raw, meta = future.result()
                     parsed = self._parse_review_response(raw)
+                    if provider == "concentrate":
+                        parsed = self._redact_parsed(parsed)
                     parsed["model_name"] = model
                     parsed["provider"] = provider
                     parsed["model_id"] = meta.get("model_id", model)
                     parsed["prompt_hash"] = prompt_hashes[idx]
                     parsed["response_hash"] = f"sha256:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
                     parsed["raw_response"] = raw[:500]
-                    reviews[idx] = parsed
+                    reviews[idx] = self._note_attempt(
+                        self._with_serving_host(parsed, provider, meta), provider, round_num)
                 except Exception as e:
-                    reviews[idx] = self._fail_closed_review(
+                    meta = meta or getattr(e, "concentrate_meta", {})
+                    reviews[idx] = self._note_attempt(self._with_serving_host(self._fail_closed_review(
                         "Provider review failed",
                         model_name=model,
                         provider=provider,
-                        model_id=model,
+                        model_id=self._failed_model_id(provider, model, meta),
                         prompt_hash=prompt_hashes.get(idx, ""),
                         response_hash="",
                         error=type(e).__name__,
-                    )
+                    ), provider, meta), provider, round_num)
         return [r for r in reviews if r is not None]
 
     def _build_crosscheck_prompt(
@@ -1187,8 +1306,68 @@ Respond only through the required structured verdict schema:
         avg_conf = sum(r.get("confidence", 0) for r in valid) / len(valid)
         return avg_conf >= 0.85
 
+    def _attach_skipped(self, result, review_wanted: bool):
+        """Record configured-but-skipped models on a result that ran no AI review.
+
+        Coverage is marked incomplete only when review was wanted. The caller
+        decides: AI review switched on and an effective tier (after any
+        override) that asks for reviewers; or, when the diff could not be
+        parsed and no tier is known, AI review switched on. With review off,
+        or an effective L0, nothing was missed, so the skipped models are
+        recorded but coverage stays as computed.
+        """
+        if self.models_skipped:
+            mmr = dict(result.multi_model_review or {})
+            mmr["models_skipped"] = list(self.models_skipped)
+            result.multi_model_review = mmr
+            coverage = {"attempted": 0, "succeeded": 0, "failed": 0, "failures": []}
+            coverage.update(result.review_coverage or {})
+            coverage["skipped"] = len(self.models_skipped)
+            if review_wanted:
+                coverage["complete"] = False
+            result.review_coverage = coverage
+        return result
+
+    @classmethod
+    def _failed_model_id(cls, provider: str, model: str, meta: dict) -> str:
+        """model_id for a failed review. A Concentrate response that arrived keeps the
+        model the gateway reported even when processing it failed afterwards."""
+        if provider == "concentrate" and meta.get("model_id"):
+            return meta["model_id"]
+        return cls._unreported_model_id(provider, model)
+
+    def _note_attempt(self, review: dict, provider: str, round_num: int) -> dict:
+        """Keep provenance of a Concentrate attempt for sealing, whatever round it was."""
+        if provider == "concentrate":
+            entry = {
+                "round": round_num,
+                "model_name": review.get("model_name", ""),
+                "model_id": review.get("model_id", NOT_REPORTED),
+                "serving_host": review.get("serving_host", NOT_EXPOSED),
+                "prompt_hash": review.get("prompt_hash", ""),
+                "response_hash": review.get("response_hash", ""),
+                "failed": self._review_failed(review),
+            }
+            with self._concentrate_lock:
+                self._concentrate_attempts.append(entry)
+        return review
+
+    @staticmethod
+    def _with_serving_host(review: dict, provider: str, meta: dict) -> dict:
+        if provider == "concentrate":
+            review["serving_host"] = meta.get("serving_host") or NOT_EXPOSED
+        return review
+
+    @staticmethod
+    def _unreported_model_id(provider: str, model: str) -> str:
+        """model_id for a call that produced no response. Concentrate records that the
+        gateway reported nothing; older providers keep their v2.7.4 behaviour."""
+        return NOT_REPORTED if provider == "concentrate" else model
+
     def _call_provider(self, provider: str, model: str, prompt: str) -> tuple[str, dict]:
         """Dispatch a prompt to the appropriate provider and return (text, metadata)."""
+        if provider == "concentrate":
+            return self._call_concentrate(prompt, model)
         if provider == "ollama":
             return self._call_ollama(prompt, model)
         elif provider == "openrouter":
@@ -1248,29 +1427,33 @@ Respond only through the required structured verdict schema:
             rubric_packs=rubric_packs)
         prompt_hash = f"sha256:{hashlib.sha256(prompt.encode('utf-8')).hexdigest()}"
 
+        meta: dict = {}
         try:
             response, meta = self._call_provider(provider, model, prompt)
 
             # Parse response
             parsed = self._parse_review_response(response)
+            if provider == "concentrate":
+                parsed = self._redact_parsed(parsed)
             parsed["model_name"] = model
             parsed["provider"] = provider
             parsed["model_id"] = meta.get("model_id", model)
             parsed["prompt_hash"] = prompt_hash
             parsed["response_hash"] = f"sha256:{hashlib.sha256(response.encode('utf-8')).hexdigest()}"
             parsed["raw_response"] = response[:500]  # Truncate for storage
-            return parsed
+            return self._note_attempt(self._with_serving_host(parsed, provider, meta), provider, 1)
 
         except Exception as e:
-            return self._fail_closed_review(
+            meta = meta or getattr(e, "concentrate_meta", {})
+            return self._note_attempt(self._with_serving_host(self._fail_closed_review(
                 "Provider review failed",
                 model_name=model,
                 provider=provider,
-                model_id=model,
+                model_id=self._failed_model_id(provider, model, meta),
                 prompt_hash=prompt_hash,
                 response_hash="",
                 error=type(e).__name__,
-            )
+            ), provider, meta), provider, 1)
 
     def _build_review_prompt(
         self, diff_content: str, sensitive_zones: list,
@@ -1476,7 +1659,7 @@ Respond ONLY with the structured object above."""
                 schema_error=True,
                 raw_response=raw_response[:500],
             )
-        if risk_assessment not in AI_REVIEW_RISK_ASSESSMENTS:
+        if not isinstance(risk_assessment, str) or risk_assessment not in AI_REVIEW_RISK_ASSESSMENTS:
             return self._fail_closed_review(
                 "AI review output rejected: risk_assessment is not allowed",
                 schema_error=True,
@@ -1811,6 +1994,141 @@ Respond ONLY with the structured object above."""
             max_tokens=1000,
         )
         return response.choices[0].message.content, {"model_id": response.model or model}
+
+    def _record_concentrate_cost(self, header: Optional[str]) -> None:
+        """Ledger every charged attempt (all rounds, failures included). None = not reported."""
+        try:
+            cost = float(header)
+            if not math.isfinite(cost) or cost < 0:
+                cost = None
+        except (TypeError, ValueError):
+            cost = None
+        with self._concentrate_lock:
+            self._concentrate_ledger.append(cost)
+
+    def _concentrate_cost_summary(self) -> dict:
+        with self._concentrate_lock:
+            ledger = list(self._concentrate_ledger)
+        unreported = sum(1 for c in ledger if c is None)
+        total = round(sum(c for c in ledger if c is not None), 6)
+        return {
+            "calls": len(ledger),
+            "unreported_calls": unreported,
+            # A missing charge makes the total unknown; it is never counted as zero.
+            "total_usd": "unknown" if unreported else total,
+        }
+
+    def _redact_key(self, value: str) -> str:
+        """Replace the configured key in gateway text, including spellings where any
+        character is a JSON unicode escape (decoding would otherwise restore it)."""
+        key = self.concentrate_key
+        if not key or not isinstance(value, str):
+            return value
+        # Each character matches itself or its literal backslash-u-hex escape.
+        pattern = "".join(
+            r"(?:%s|\\u%04x)" % (re.escape(c), ord(c)) for c in key)
+        return re.sub(pattern, "[REDACTED_KEY]", value, flags=re.IGNORECASE)
+
+    def _redact_parsed(self, value):
+        """Redact the key from every string of an already-decoded review."""
+        if isinstance(value, str):
+            return self._redact_key(value)
+        if isinstance(value, list):
+            return [self._redact_parsed(v) for v in value]
+        if isinstance(value, dict):
+            return {k: self._redact_parsed(v) for k, v in value.items()}
+        return value
+
+    def _ambient_header_mask(self) -> dict:
+        """Override every header OPENAI_CUSTOM_HEADERS would add, parsed the way the
+        SDK parses it, so ambient config cannot shape the body the SDK serialises (a
+        multipart Content-Type would otherwise re-encode it before any hook runs).
+        Authorization is re-set to our key, since omitting it fails the SDK's auth check."""
+        import openai
+
+        mask = {}
+        for line in os.environ.get("OPENAI_CUSTOM_HEADERS", "").split("\n"):
+            colon = line.find(":")
+            if colon >= 0:
+                name = line[:colon].strip()
+                mask[name] = (f"Bearer {self.concentrate_key}" if name.lower() == "authorization"
+                              else openai.Omit())
+        return mask
+
+    def _reported_model(self, http_response) -> str:
+        """The model a Concentrate response body reports, redacted; NOT_REPORTED if none."""
+        try:
+            body = http_response.json()
+            reported = body.get("model") if isinstance(body, dict) else None
+        except Exception:
+            reported = None
+        return self._redact_key(reported) if isinstance(reported, str) and reported else NOT_REPORTED
+
+    def _pin_concentrate_headers(self, request) -> None:
+        """Rebuild the outgoing headers so ambient SDK config can neither replace
+        the Concentrate key nor ride along to the gateway. Done per client, not by
+        editing os.environ, so concurrent legacy providers keep their config."""
+        import httpx
+
+        body = request.read()
+        headers = {k: v for k, v in request.headers.items() if k.lower() in CONCENTRATE_PASS_HEADERS}
+        headers.update({
+            "Host": request.url.netloc.decode("ascii"),
+            "Authorization": f"Bearer {self.concentrate_key}",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        })
+        request.headers = httpx.Headers(headers)
+
+    def _call_concentrate(self, prompt: str, model: str) -> tuple[str, dict]:
+        """Call the Concentrate gateway (OpenAI-compatible) and return (text, metadata)."""
+        _silence_sdk_debug_logging()
+        import httpx
+        import openai
+
+        # Redirects are refused: httpx keeps the request body across a 307/308, so
+        # following one could forward the diff to another origin.
+        http = httpx.Client(follow_redirects=False, timeout=httpx.Timeout(180.0),
+                            transport=self._concentrate_transport,
+                            event_hooks={"request": [self._pin_concentrate_headers]})
+        try:
+            client = openai.OpenAI(api_key=self.concentrate_key, base_url=CONCENTRATE_BASE_URL,
+                                   http_client=http, max_retries=0,
+                                   default_headers=self._ambient_header_mask())
+            try:
+                raw = client.chat.completions.with_raw_response.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=CONCENTRATE_MAX_TOKENS,
+                    response_format=self._openai_review_response_format(),
+                )
+            except openai.APIStatusError as e:
+                self._record_concentrate_cost(e.response.headers.get("x-concentrate-cost"))
+                # The error body is never kept; only the model it reports, redacted.
+                e.concentrate_meta = {"model_id": self._reported_model(e.response),
+                                      "serving_host": NOT_EXPOSED}
+                raise
+            except Exception:
+                self._record_concentrate_cost(None)  # charge, if any, is unknown
+                raise
+            self._record_concentrate_cost(raw.headers.get("x-concentrate-cost"))
+            # Read the reported model from the raw body first, so no malformed
+            # completion envelope can erase an identity the gateway did send.
+            meta = {"model_id": self._reported_model(raw.http_response),
+                    "serving_host": NOT_EXPOSED}
+            try:
+                response = raw.parse()
+                choice = response.choices[0] if response.choices else None
+                text = choice.message.content if choice is not None and choice.message is not None else None
+            except Exception:
+                text = None
+            # Null, missing or unreadable content is a failed review, not a lost
+            # identity: the strict parser rejects "" fail-closed and meta is kept.
+            # Gateway-controlled text never carries our credential into reviews,
+            # comments or the evidence bundle, even if the gateway echoes it.
+            return (self._redact_key(text) if isinstance(text, str) else ""), meta
+        finally:
+            http.close()
 
     def _call_openrouter(self, prompt: str, model: str) -> tuple[str, dict]:
         """Call OpenRouter API and return (text, metadata)."""
