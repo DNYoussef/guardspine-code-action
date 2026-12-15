@@ -371,7 +371,13 @@ class PIIShieldClient:
                     # "remote_error" was the HTTP-era key name; renamed so an
                     # auditor reading a bundle is not sent hunting for a
                     # network hop that does not exist.
-                    metadata={"warning": "PII-Shield engine failed; running fail-open passthrough", "engine_error": engine_error},
+                    # engine_error is free text; engine_error_type is the
+                    # bounded part, the one the bundle keeps verbatim.
+                    metadata={
+                        "warning": "PII-Shield engine failed; running fail-open passthrough",
+                        "engine_error": engine_error,
+                        "engine_error_type": type(exc).__name__,
+                    },
                 )
 
         # mode == "local" -- the only value left after auto/remote above,

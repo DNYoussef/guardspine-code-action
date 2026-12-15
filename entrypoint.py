@@ -1302,27 +1302,62 @@ def _restore_approval_records(sanitized: dict, original: dict) -> None:
                 sanitized[key][index] = record
 
 
+# What _restore_redaction_records puts back after the bundle stage. Each field
+# is written by this Action from a constant, an enum, a counter, a hash, a
+# stage name, the engine's package version or the configured
+# pii_shield_salt_fingerprint -- never from diff text or an exception message.
+# Anything not listed (engine_error, the event actor, titles) keeps whatever
+# the bundle stage made of it.
+_RESTORED_FIELDS = {
+    # bundle_id is a uuid5 of repository/PR/commit; created_at is the run's
+    # clock. The real engine has been seen hiding created_at.
+    "bundle": ("bundle_id", "created_at"),
+    "event": ("event_type", "timestamp"),
+    "sanitization": (
+        "engine_name", "engine_version", "method", "token_format", "salt_fingerprint",
+        "redaction_count", "redactions_by_type", "input_hash", "output_hash",
+        "applied_to", "stages", "status",
+    ),
+    "pii_shield": (
+        "enabled", "mode", "provider", "changed", "redaction_count",
+        "signal_count", "input_hash", "output_hash",
+    ),
+    "pii_shield.details": (
+        "engine", "engine_version", "transport", "input_format", "engine_error_type",
+    ),
+}
+
+
+def _restore_fields(target: Any, source: Any, kind: str) -> None:
+    if isinstance(target, dict) and isinstance(source, dict):
+        for key in _RESTORED_FIELDS[kind]:
+            if key in source:
+                target[key] = source[key]
+
+
 def _restore_redaction_records(sanitized: dict, original: dict) -> None:
     """Put back what the Action wrote about itself after PII sanitization.
 
     The engine reads the whole bundle as text, so it can hide parts of the
     redaction attestation (the engine name, the salt) and of the event
-    structure (an event_type such as "pr_submitted"). None of these fields
-    hold diff content.
+    structure (an event_type such as "pr_submitted"). Only the bounded fields
+    in _RESTORED_FIELDS come back.
     """
-    meta = ("pii_shield", "sanitization")
-    pairs = [
-        (sanitized, original, meta),
-        (sanitized.get("analysis_snapshot"), original.get("analysis_snapshot"), meta),
-    ]
+    def blocks(bundle):
+        events = bundle.get("events") or []
+        return [bundle, bundle.get("analysis_snapshot") or {},
+                *(e.get("data") or {} for e in events)]
+
+    _restore_fields(sanitized, original, "bundle")
     for s, o in zip(sanitized.get("events") or [], original.get("events") or []):
-        pairs.append((s, o, ("event_type", "timestamp")))
-        pairs.append((s.get("data"), o.get("data"), meta))
-    for container, source, keys in pairs:
-        if isinstance(container, dict) and isinstance(source, dict):
-            for key in keys:
-                if key in source:
-                    container[key] = source[key]
+        _restore_fields(s, o, "event")
+    for s, o in zip(blocks(sanitized), blocks(original)):
+        if not (isinstance(s, dict) and isinstance(o, dict)):
+            continue
+        _restore_fields(s.get("sanitization"), o.get("sanitization"), "sanitization")
+        _restore_fields(s.get("pii_shield"), o.get("pii_shield"), "pii_shield")
+        _restore_fields((s.get("pii_shield") or {}).get("details"),
+                        (o.get("pii_shield") or {}).get("details"), "pii_shield.details")
 
 
 def collect_human_approvals(

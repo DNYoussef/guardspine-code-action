@@ -8,6 +8,7 @@ the inputs and the saved bundle is the shipped code.
 """
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -49,10 +50,11 @@ def _fails_for(purpose):
     return patch.object(PIIShieldClient, "sanitize_json_document", sanitize)
 
 
-def _run(engine, findings=(), extra=(), **inputs):
+def _run(engine, findings=(), extra=(), public_keys=None, **inputs):
     """Run main() once; return (exit code, saved bundle or None).
 
-    A saved bundle must verify, with the Action's verifier and the kernel's.
+    A saved bundle must verify, with the Action's verifier and the kernel's
+    (given public_keys when the bundle is signed).
     """
     StubAnalyzer, StubClassifier, packet, raw_diff = _make_stubs()
     if findings:
@@ -100,7 +102,7 @@ def _run(engine, findings=(), extra=(), **inputs):
         if bundle is not None:
             ok, message = verify_bundle_chain(bundle)
             assert ok, message
-            kernel = verify_bundle(bundle)
+            kernel = verify_bundle(bundle, public_keys=public_keys)
             assert kernel["valid"], kernel["errors"][:3]
         return ctx.value.code, bundle
 
@@ -162,14 +164,60 @@ def test_a_bundle_the_engine_redacted_still_verifies():
     must cover the redacted content. The real engine has also been seen
     hiding an event_type, which is structure, not diff content."""
     def engine(self, text):
-        return text.replace(EMAIL, TOKEN).replace("pr_submitted", TOKEN)
+        hidden = text.replace(EMAIL, TOKEN).replace("pr_submitted", TOKEN)
+        return re.sub(r'"created_at": "[^"]+"', f'"created_at": "{TOKEN}"', hidden)
     code, bundle = _run(engine, INPUT_PII_SHIELD_MODE="auto")
     assert code == 0
+    assert TOKEN not in bundle["created_at"]
     first = bundle["events"][0]
     assert first["data"]["title"] == f"Fix login for {TOKEN}"
     assert first["event_type"] == "pr_submitted"
     assert EMAIL not in json.dumps(bundle)
     assert bundle["sanitization"]["stages"]["evidence_bundle"]["text_changed"] is True
+
+
+def test_an_engine_error_message_is_not_put_back_after_bundle_redaction():
+    """The diff stage fails open with an exception whose text carries a
+    marker; the bundle stage redacts it. Restoring the Action's own records
+    must keep the exception type and leave the message as redacted."""
+    marker = "MARKER-7f3a"
+
+    def engine(self, text):
+        if marker not in text:
+            raise RuntimeError(f"engine down near {marker}")
+        return text.replace(marker, TOKEN)
+    code, bundle = _run(engine, INPUT_PII_SHIELD_MODE="auto",
+                        INPUT_PII_SHIELD_FAIL_CLOSED="false")
+    assert code == 0
+    assert marker not in json.dumps(bundle)
+    for block in (bundle["analysis_snapshot"]["pii_shield"],
+                  bundle["events"][1]["data"]["pii_shield"]):
+        assert block["details"]["engine_error_type"] == "RuntimeError"
+        assert block["provider"] == "passthrough"
+
+
+def test_a_signed_redacted_bundle_verifies_with_the_public_key_only():
+    """README: a signed bundle passes the kernel's verify_bundle only when the
+    caller supplies the matching public key."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    key = ed25519.Ed25519PrivateKey.generate()
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode()
+    public_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    code, bundle = _run(_engine_hides(EMAIL), public_keys={"test-key": public_pem},
+                        INPUT_PII_SHIELD_MODE="auto", INPUT_ATTESTATION_KEY=private_pem,
+                        INPUT_ATTESTATION_KEY_ID="test-key")
+    assert code == 0
+    assert bundle["signatures"] and EMAIL not in json.dumps(bundle)
+    assert not verify_bundle(bundle)["valid"]
+    ok, message = verify_bundle_chain(bundle, trusted_keys={"test-key": public_pem},
+                                      require_signature=True)
+    assert ok, message
 
 
 def test_a_bundle_stage_failure_fail_open_still_verifies():
