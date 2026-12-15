@@ -36,14 +36,27 @@ recover is categories: the engine reports none, so every reconstructed
 zone is the single constant "pii" and `redactions_by_type` stays empty.
 If per-category findings are wanted later they come from upstream, not
 from re-adding a network call.
+
+ONE LINE AT A TIME. The engine splits tokens on spaces only: not on line
+breaks, not on JSON punctuation. Handed a whole text, a hit at the end of
+one line swallowed the first word of the next line (diff lines merged in
+the AI prompt; an email followed by "\nTag:" was not recognised at all).
+Handed a serialized JSON document, a hit next to a quote character came
+back wrapped in raw quote characters, so the document no longer parsed or,
+worse, parsed with two list items merged. So every unit of text reaches
+the engine one line at a time, line breaks are put back exactly as they
+were, and a JSON document is never serialized for the engine: each string
+value is redacted on its own. A line that comes back with a line break in
+it, or with the wrapper's drop sentinel, is an engine failure.
 """
 
 
 import hashlib
 import json
 import os
+import re
 import sys
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -125,46 +138,44 @@ def _is_hash_field(key: str) -> bool:
     return any(key.endswith(s) for s in _HASH_FIELD_SUFFIXES) or key in _HASH_FIELD_EXACT
 
 
-def _extract_hash_fields(obj: Any, _prefix: str = "") -> dict[str, Any]:
-    """Recursively extract hash/signature fields, returning {dotted_path: value}."""
-    preserved: dict[str, Any] = {}
-    if isinstance(obj, dict):
-        for key in list(obj.keys()):
-            path = f"{_prefix}.{key}" if _prefix else key
-            if _is_hash_field(key) and isinstance(obj[key], str):
-                preserved[path] = obj.pop(key)
-            elif isinstance(obj[key], (dict, list)):
-                preserved.update(_extract_hash_fields(obj[key], path))
-    elif isinstance(obj, list):
-        for idx, item in enumerate(obj):
-            if isinstance(item, (dict, list)):
-                preserved.update(_extract_hash_fields(item, f"{_prefix}[{idx}]"))
-    return preserved
+# Every line break is kept exactly as it was (LF, CRLF, a lone CR), and the
+# engine never sees one.
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+# What the pii-shield-wasi wrapper returns, as its WHOLE output, when the
+# engine raises or cannot allocate under fail_policy="closed". The WASM
+# binary itself never emits it (2.1.1 contains no such string), so a line
+# that comes back as exactly this, when the line was something else, is a
+# failure. A line that WAS exactly this comes back unchanged either way.
+_DROP_MARK = "[PII_SHIELD_DROP"
+_DROP_SENTINEL = "[PII_SHIELD_DROP: FATAL_ERROR]"
+_TOKEN_MARK = "[HIDDEN"
+
+# Unified-diff structure that must reach the reader intact. Only lines that
+# match these exactly (digits, hex, fixed words) skip the engine.
+_HUNK_HEADER = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+_DIFF_VERBATIM = re.compile(
+    r"index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6})?"
+    r"|(?:old|new|deleted file|new file) mode [0-7]{6}"
+    r"|(?:dis)?similarity index \d{1,3}%"
+    r"|\\ No newline at end of file"
+)
+# Header lines that carry paths: the keyword stays, each path segment goes
+# to the engine on its own, so a/ and b/ and the directories that are not
+# personal data stay readable.
+_DIFF_PATH_LINE = re.compile(
+    r"(diff --git |--- |\+\+\+ |rename from |rename to |copy from |copy to |Binary files )(.*)"
+)
+_PATH_SEPARATOR = re.compile(r"([/ \t])")
 
 
-def _reinject_hash_fields(obj: Any, preserved: dict[str, Any]) -> None:
-    """Re-inject previously extracted hash fields at their original paths."""
-    for path, value in preserved.items():
-        _set_by_path(obj, path, value)
-
-
-def _set_by_path(obj: Any, path: str, value: Any) -> None:
-    """Set a value in a nested dict/list by dotted path with [n] indices."""
-    parts: list[str] = []
-    for segment in path.replace("[", ".[").split("."):
-        if segment:
-            parts.append(segment)
-    cursor = obj
-    for part in parts[:-1]:
-        if part.startswith("[") and part.endswith("]"):
-            cursor = cursor[int(part[1:-1])]
-        else:
-            cursor = cursor[part]
-    last = parts[-1]
-    if last.startswith("[") and last.endswith("]"):
-        cursor[int(last[1:-1])] = value
-    else:
-        cursor[last] = value
+def _new_tokens(before: str, after: str) -> int:
+    """[HIDDEN markers the engine added, line by line. Text that already
+    contained the marker does not count as a redaction."""
+    return sum(
+        max(0, b.count(_TOKEN_MARK) - a.count(_TOKEN_MARK))
+        for a, b in zip(_LINE_BREAK.split(before), _LINE_BREAK.split(after))
+    )
 
 
 class PIIShieldError(RuntimeError):
@@ -240,6 +251,7 @@ class PIIShieldClient:
         self.timeout_seconds = timeout_seconds
         self.fail_closed = fail_closed
         self.salt_fingerprint = salt_fingerprint
+        self._shield = None  # one engine per client, built on first use
         # PII-Shield v1.2.0+: JSON array of {"pattern": ..., "name": ...} objects
         # that bypass entropy detection entirely (replaces entropy threshold tuning).
         # Default: whitelist SHA-256 hex strings in _hash fields so that
@@ -299,26 +311,6 @@ class PIIShieldClient:
     @staticmethod
     def _sha256(value: str) -> str:
         return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-    @staticmethod
-    def _with_extra_metadata(
-        result: PIIShieldResult,
-        extra: dict[str, Any],
-    ) -> PIIShieldResult:
-        metadata = dict(result.metadata)
-        metadata.update(extra)
-        return PIIShieldResult(
-            sanitized_text=result.sanitized_text,
-            changed=result.changed,
-            redaction_count=result.redaction_count,
-            redactions_by_type=dict(result.redactions_by_type),
-            mode=result.mode,
-            provider=result.provider,
-            input_hash=result.input_hash,
-            output_hash=result.output_hash,
-            signals=list(result.signals),
-            metadata=metadata,
-        )
 
     def sanitize_text(
         self,
@@ -413,70 +405,88 @@ class PIIShieldClient:
         purpose: str = "json_document",
     ) -> tuple[Any, PIIShieldResult]:
         """
-        Sanitize a JSON-like structure while preserving schema shape when possible.
+        Sanitize a JSON-like structure: every string value is redacted on its
+        own, through the same line-at-a-time path as plain text. The engine
+        never sees JSON syntax, so it cannot break it: keys, numbers,
+        booleans and null are not sent at all. The walk rebuilds every dict
+        with the same keys in the same order and every list at the same
+        length, so the shape cannot change; a string that comes back with a
+        different number of lines is an engine failure, handled under the
+        fail_closed rules like any other.
 
-        Hash and signature fields are extracted before sanitization and
-        re-injected afterwards: the in-process engine redacts bare SHA-256
-        hex on sight, and a redacted chain hash is unverifiable evidence.
+        Hash and signature fields are not sent to the engine: it redacts
+        bare SHA-256 hex on sight, and a redacted chain hash is unverifiable
+        evidence.
+
+        The input is first normalised the way json.dumps(default=str) would
+        write it (tuples become lists, other objects their str()), which is
+        what the saved artifact holds.
         """
-        import copy as _copy
+        work = json.loads(json.dumps(document, ensure_ascii=False, default=str))
+        input_text = self._serialize(work)
+        if not self.enabled or self.mode == "local":
+            # The same answers as for text: a disabled passthrough, or the
+            # local-mode refusal (PIIShieldError).
+            return document, self.sanitize_text(input_text, input_format="json", purpose=purpose)
 
-        work = _copy.deepcopy(document) if isinstance(document, (dict, list)) else document
-        preserved = _extract_hash_fields(work) if isinstance(work, (dict, list)) else {}
+        added = 0
 
-        # separators MUST keep the space after the colon. Measured against
-        # pii-shield-wasi 2.1.1: with compact '":"' the engine redacts
-        # NOTHING inside the JSON string values -- '{"a":"alice@x.com"}'
-        # comes back untouched while '{"a": "alice@x.com"}' is redacted.
-        # With the old compact form, bundle and SARIF sanitization was a
-        # silent no-op. The parse below does not care about whitespace, so
-        # the spaced form costs nothing.
-        original_json = json.dumps(
-            work,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ": "),
-            default=str,
-        )
-        result = self.sanitize_text(
-            original_json,
-            input_format="json",
-            include_findings=False,
-            purpose=purpose,
-        )
-        if not result.changed:
-            if preserved:
-                _reinject_hash_fields(work, preserved)
-            return work if preserved else document, result
+        def walk(node: Any) -> Any:
+            nonlocal added
+            if isinstance(node, dict):
+                return {k: v if isinstance(v, str) and _is_hash_field(k) else walk(v)
+                        for k, v in node.items()}
+            if isinstance(node, list):
+                return [walk(v) for v in node]
+            if isinstance(node, str):
+                out = self._redact_checked(node)
+                added += _new_tokens(node, out)
+                return out
+            return node
 
         try:
-            sanitized_document = json.loads(result.sanitized_text)
-            if preserved:
-                _reinject_hash_fields(sanitized_document, preserved)
-            return sanitized_document, result
-        except json.JSONDecodeError as exc:
-            if self.fail_closed:
-                raise PIIShieldError(
-                    f"PII-Shield returned non-JSON sanitized content for {purpose}: {exc}"
-                ) from exc
-            # The raw document goes back, so report it as a passthrough.
-            enriched = self._with_extra_metadata(
-                replace(
-                    result,
-                    provider="passthrough",
-                    changed=False,
-                    redaction_count=0,
-                    redactions_by_type={},
-                    output_hash=result.input_hash,
-                ),
-                {
-                    "parse_error": str(exc),
-                    "warning": f"sanitized {purpose} content was not valid JSON; fail-open passthrough",
+            sanitized = walk(work)
+        except Exception as exc:
+            if self.mode == "remote" or self.fail_closed:
+                raise PIIShieldError(f"PII-Shield engine failed for {purpose}: {exc}") from exc
+            input_hash = self._sha256(input_text)
+            # The raw document goes back, so it is reported as a passthrough.
+            return document, PIIShieldResult(
+                sanitized_text=input_text,
+                changed=False,
+                redaction_count=0,
+                redactions_by_type={},
+                mode="auto",
+                provider="passthrough",
+                input_hash=input_hash,
+                output_hash=input_hash,
+                signals=[],
+                metadata={
+                    "warning": f"PII-Shield engine failed for {purpose}; fail-open passthrough",
+                    "engine_error": str(exc),
+                    "engine_error_type": type(exc).__name__,
                 },
             )
-            if preserved:
-                _reinject_hash_fields(document, preserved)
-            return document, enriched
+
+        output_text = self._serialize(sanitized)
+        changed = output_text != input_text
+        return (sanitized if changed else document), PIIShieldResult(
+            sanitized_text=output_text,
+            changed=changed,
+            redaction_count=added,
+            redactions_by_type={},
+            mode="wasm-local",
+            provider="pii-shield-wasi",
+            input_hash=self._sha256(input_text),
+            output_hash=self._sha256(output_text),
+            signals=self._signals_from_line_diff(input_text, output_text) if changed else [],
+            metadata=self._engine_metadata("json"),
+        )
+
+    @staticmethod
+    def _serialize(document: Any) -> str:
+        """The stable text a JSON stage's hashes are taken over."""
+        return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ": "))
 
     def _sanitize_remote(
         self,
@@ -490,19 +500,131 @@ class PIIShieldClient:
         churn in every call site for no behavioural gain."""
         return self._sanitize_via_wasm(text, input_format, include_findings, purpose)
 
+    def _engine_redact(self, line: str) -> str:
+        """The single call into the engine, for one line. One engine per
+        client: building one costs about 0.6 s, and it carries no state from
+        one call to the next (checked against a fresh engine, in any order).
+
+        fail_policy is always "closed" here, whatever the client's
+        fail_closed says: the wrapper then reports a failure as its drop
+        sentinel, which _redact_line turns into an error that the caller
+        handles under fail_closed. Under "open" the wrapper returns the
+        input unchanged on failure, which no caller could tell apart from
+        "nothing to redact".
+        """
+        if self._shield is None:
+            shield_cls, config_cls = _load_wasm_engine()
+            self._shield = shield_cls(config_cls(
+                salt=self.salt_fingerprint or None,
+                fail_policy="closed",
+            ))
+        return self._shield.redact(line)
+
+    def _redact_line(self, line: str) -> str:
+        """One line through the engine, refused if it came back as the drop
+        sentinel. Checked here, per line, because only here can a dropped
+        line be told from one that held the sentinel text to begin with.
+        A line break in the answer is caught by _redact_checked."""
+        if not line.strip():
+            return line
+        out = self._engine_redact(line)
+        if not isinstance(out, str):
+            raise RuntimeError("the engine returned no text")
+        if ((out == _DROP_SENTINEL and line != _DROP_SENTINEL)
+                or out.count(_DROP_MARK) > line.count(_DROP_MARK)):
+            raise RuntimeError("the engine dropped a line (PII_SHIELD_DROP)")
+        return out
+
     def _redact(self, text: str) -> str:
-        """The single call into the engine. Isolated so a test can make it
-        fail and prove fail-closed still holds after the transport change."""
-        wasm_shield_cls, wasm_config_cls = _load_wasm_engine()
-        shield = wasm_shield_cls(wasm_config_cls(
-            salt=self.salt_fingerprint or None,
-            # The engine's own policy knob. Ours is enforced by the caller
-            # (sanitize_text re-raises), but passing it through means the
-            # engine does not quietly fail open underneath a fail-closed
-            # configuration.
-            fail_policy="closed" if self.fail_closed else "open",
-        ))
-        return shield.redact(text)
+        """Redact one unit of text (a value, a diff line's content, a comment)
+        ONE LINE AT A TIME, putting every line break back as it was. The
+        seam tests use to inject engine behaviour; _redact_checked holds
+        whatever comes back to the line-break rule."""
+        out, pos = [], 0
+        for brk in _LINE_BREAK.finditer(text):
+            out.append(self._redact_line(text[pos:brk.start()]))
+            out.append(brk.group())
+            pos = brk.end()
+        out.append(self._redact_line(text[pos:]))
+        return "".join(out)
+
+    def _redact_checked(self, text: str) -> str:
+        """_redact, refused unless the text kept its line breaks, in order:
+        the same number of lines out as in."""
+        out = self._redact(text)
+        if not isinstance(out, str):
+            raise RuntimeError("the engine returned no text")
+        if _LINE_BREAK.findall(out) != _LINE_BREAK.findall(text):
+            raise RuntimeError("the line breaks changed")
+        return out
+
+    def _redact_diff(self, diff: str) -> str:
+        """A unified diff, line by line, keeping what the reader needs to
+        follow it: hunk headers (ranges verbatim, the trailing context
+        redacted), the leading +, - or space of every line within a hunk's
+        line counts, index and mode lines, and the keywords and a/ b/
+        prefixes of file headers, whose path segments go to the engine one
+        at a time. Inside a hunk the old and new line counts decide what is
+        content, so a content line that happens to start with "+++ " is
+        still treated as content. A line past the counts of a malformed
+        hunk is redacted whole, tag included: its content is still
+        redacted, but the engine may take the tag into a token."""
+        old = new = 0
+
+        def one(line: str) -> str:
+            nonlocal old, new
+            if line[:1] not in ("+", "-", " ", "\\", ""):
+                # No hunk line starts with anything else: the counts in the
+                # hunk header were wrong, and this line is a header again.
+                old = new = 0
+            if old > 0 or new > 0:
+                tag = line[:1]
+                if tag == "\\":
+                    return line if _DIFF_VERBATIM.fullmatch(line) else self._redact_checked(line)
+                if tag == "-":
+                    old -= 1
+                elif tag == "+":
+                    new -= 1
+                else:  # " ", or an empty context line
+                    old -= 1
+                    new -= 1
+                if tag in ("+", "-", " "):
+                    return tag + self._redact_checked(line[1:])
+                return self._redact_checked(line)
+            hunk = _HUNK_HEADER.match(line)
+            if hunk:
+                old = int(hunk.group(1)) if hunk.group(1) is not None else 1
+                new = int(hunk.group(2)) if hunk.group(2) is not None else 1
+                return hunk.group(0) + self._redact_checked(line[hunk.end():])
+            if _DIFF_VERBATIM.fullmatch(line):
+                return line
+            header = _DIFF_PATH_LINE.match(line)
+            if header:
+                return header.group(1) + "".join(
+                    part if not part or _PATH_SEPARATOR.fullmatch(part)
+                    else self._redact_checked(part)
+                    for part in _PATH_SEPARATOR.split(header.group(2))
+                )
+            return self._redact_checked(line)
+
+        out, pos = [], 0
+        for brk in _LINE_BREAK.finditer(diff):
+            out.append(one(diff[pos:brk.start()]))
+            out.append(brk.group())
+            pos = brk.end()
+        out.append(one(diff[pos:]))
+        return "".join(out)
+
+    @staticmethod
+    def _engine_metadata(input_format: str) -> dict[str, Any]:
+        return {
+            "input_format": input_format,
+            "engine": "wasm",
+            # Omitted (not guessed) when package metadata is unreadable;
+            # the sanitization summary then reports "unknown".
+            **({"engine_version": v} if (v := _engine_version()) else {}),
+            "transport": "in-process",
+        }
 
     def _sanitize_via_wasm(
         self,
@@ -511,26 +633,31 @@ class PIIShieldClient:
         include_findings: bool,
         purpose: str | None,
     ) -> PIIShieldResult:
-        """In-process redaction via the published pii-shield-wasi package.
+        """In-process redaction via the published pii-shield-wasi package,
+        one line at a time (see the module docstring); a diff keeps its
+        structure (_redact_diff).
 
         Previously this drove wasmtime directly against a 4 MB
         `lib/pii-shield.wasm` vendored into the repo. Using the package
         means upstream fixes arrive by version bump instead of by copying a
-        binary -- which matters, because 2.1.1 carries fixes for redaction
-        cascading past a hit and for mangling unbalanced quotes, both of
-        which would corrupt a diff we then present as evidence.
+        binary.
         """
         try:
-            sanitized = self._redact(text)
+            if input_format == "diff":
+                sanitized = self._redact_diff(text)
+                if _LINE_BREAK.findall(sanitized) != _LINE_BREAK.findall(text):
+                    raise RuntimeError("the line breaks changed")
+            else:
+                sanitized = self._redact_checked(text)
         except Exception as exc:
             raise RuntimeError(f"WASM PII-Shield failed: {exc}") from exc
 
         changed = sanitized != text
-        # The engine returns text, not a count. Counting its own marker is
-        # the honest approximation available, and it is reported as a count
-        # rather than as findings so nobody mistakes it for structured
-        # detection the package does not provide.
-        redaction_count = sanitized.count("[HIDDEN") if changed else 0
+        # The engine returns text, not a count. Counting the markers it
+        # added is the honest approximation available, and it is reported as
+        # a count rather than as findings so nobody mistakes it for
+        # structured detection the package does not provide.
+        redaction_count = _new_tokens(text, sanitized) if changed else 0
 
         # Reconstruct zones from the text the engine DID give us. When this
         # was signals=[], entrypoint.py still merged to_sensitive_zones()
@@ -554,14 +681,7 @@ class PIIShieldClient:
             input_hash=self._sha256(text),
             output_hash=self._sha256(sanitized),
             signals=signals,
-            metadata={
-                "input_format": input_format,
-                "engine": "wasm",
-                # Omitted (not guessed) when package metadata is unreadable;
-                # the sanitization summary then reports "unknown".
-                **({"engine_version": v} if (v := _engine_version()) else {}),
-                "transport": "in-process",
-            },
+            metadata=self._engine_metadata(input_format),
         )
 
     @staticmethod
@@ -599,7 +719,7 @@ class PIIShieldClient:
             signals = [
                 # A changed line with no [HIDDEN marker still counts as 1:
                 # the line demonstrably held something the engine removed.
-                _signal(idx, max(1, out.count("[HIDDEN")))
+                _signal(idx, max(1, out.count(_TOKEN_MARK) - src.count(_TOKEN_MARK)))
                 for idx, (src, out) in enumerate(zip(in_lines, out_lines), start=1)
                 if src != out
             ]

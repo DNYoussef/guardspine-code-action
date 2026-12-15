@@ -9,7 +9,8 @@ output contained PII. These tests fail on the empty-signals version and
 pass only when line-diff reconstruction is in place.
 
 Engine calls are injected at `PIIShieldClient._redact`, the seam the
-production code isolates for exactly this purpose, so every test is
+production code isolates for exactly this purpose (it is handed one line
+at a time), so every test is
 deterministic and none depends on what the current engine version
 happens to detect.
 """
@@ -22,7 +23,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.pii_shield import PIIShieldClient
+from src.pii_shield import PIIShieldClient, PIIShieldError
 
 INPUT_TEXT = (
     "line one is clean\n"
@@ -39,13 +40,13 @@ REDACTED_ALIGNED = (
     "ssn = '[HIDDEN:c3d4]'\n"
 )
 
-# Fewer lines than the input -- the engine reflowed. Blind zipping would
-# attribute changes to the wrong lines, so this must fall back to one
-# coarse whole-document zone rather than emitting wrong lines or none.
-REDACTED_REFLOWED = (
-    "line one is clean\n"
-    "[HIDDEN:a1b2] [HIDDEN:c3d4]\n"
-)
+
+
+def _engine(redacted):
+    """The engine is called one line at a time; this one answers each input
+    line with the line at the same position in *redacted*."""
+    answers = dict(zip(INPUT_TEXT.split("\n"), redacted.split("\n")))
+    return patch.object(PIIShieldClient, "_redact", side_effect=lambda text: answers.get(text, text))
 
 
 def _client() -> PIIShieldClient:
@@ -57,7 +58,7 @@ class TestZoneReconstruction(unittest.TestCase):
         """THE regression test: PII on lines 2 and 4 must yield zones for
         lines 2 and 4. On the empty-signals version this list is [] and
         the classifier scores nothing."""
-        with patch.object(PIIShieldClient, "_redact", return_value=REDACTED_ALIGNED):
+        with _engine(REDACTED_ALIGNED):
             result = _client().sanitize_diff(INPUT_TEXT)
 
         zones = result.to_sensitive_zones()
@@ -73,7 +74,7 @@ class TestZoneReconstruction(unittest.TestCase):
         """A zone is a location and a count. If the matched value or even
         the [HIDDEN:...] token leaks into a zone, risk metadata becomes a
         PII sink -- the exact failure this module exists to prevent."""
-        with patch.object(PIIShieldClient, "_redact", return_value=REDACTED_ALIGNED):
+        with _engine(REDACTED_ALIGNED):
             result = _client().sanitize_diff(INPUT_TEXT)
 
         zones = result.to_sensitive_zones()
@@ -86,23 +87,25 @@ class TestZoneReconstruction(unittest.TestCase):
                 self.assertNotIn("123-45-6789", value)
                 self.assertNotIn("[HIDDEN", value)
 
-    def test_reflowed_output_yields_coarse_zone_not_silence(self):
-        """When line counts differ, alignment is not trusted; the honest
-        degradation is one whole-document zone (line=None), never zero
-        zones -- zero is the silent-regression shape."""
-        with patch.object(PIIShieldClient, "_redact", return_value=REDACTED_REFLOWED):
-            result = _client().sanitize_diff(INPUT_TEXT)
-
-        zones = result.to_sensitive_zones()
-        self.assertEqual(len(zones), 1)
-        self.assertIsNone(zones[0]["line"])
-        self.assertEqual(zones[0]["zone"], "pii")
-        self.assertGreaterEqual(zones[0]["count"], 1)
+    def test_output_with_a_new_line_break_is_an_engine_failure(self):
+        """The engine is handed one line at a time, so a line that comes
+        back as two is not a redaction: zones would point at the wrong
+        lines and the diff the AI reads would no longer match the PR. It
+        used to degrade to one coarse zone; it is now refused, under the
+        fail_closed rules like any other engine failure."""
+        reflow = patch.object(PIIShieldClient, "_redact", side_effect=lambda text: text + "\n[HIDDEN:a1b2]"
+                              if "alice" in text else text)
+        with reflow, self.assertRaises(PIIShieldError):
+            _client().sanitize_diff(INPUT_TEXT)
+        with reflow:
+            result = PIIShieldClient(enabled=True, fail_closed=False).sanitize_diff(INPUT_TEXT)
+        self.assertEqual(result.provider, "passthrough")
+        self.assertEqual(result.to_sensitive_zones(), [])
 
     def test_unchanged_text_yields_no_zones(self):
         """No redaction means no PII evidence; inventing a zone here would
         escalate every clean diff to critical."""
-        with patch.object(PIIShieldClient, "_redact", return_value=INPUT_TEXT):
+        with _engine(INPUT_TEXT):
             result = _client().sanitize_diff(INPUT_TEXT)
 
         self.assertFalse(result.changed)
@@ -111,7 +114,7 @@ class TestZoneReconstruction(unittest.TestCase):
     def test_metadata_signal_count_reflects_reconstruction(self):
         """to_metadata()'s signal_count fed dashboards; it must count the
         reconstructed zones, not stay pinned at 0."""
-        with patch.object(PIIShieldClient, "_redact", return_value=REDACTED_ALIGNED):
+        with _engine(REDACTED_ALIGNED):
             result = _client().sanitize_diff(INPUT_TEXT)
 
         self.assertEqual(result.to_metadata()["signal_count"], 2)

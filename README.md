@@ -751,28 +751,31 @@ Every AI code review sends diff content to language models. That diff might cont
 
 Without sanitization, these secrets get forwarded to whichever AI provider you have configured -- OpenRouter, Anthropic, OpenAI, or any other third party. Even with Ollama (local models), secrets persist in evidence bundles that may be stored for years and shared with auditors.
 
-PII-Shield reduces this by detecting high-entropy strings using **Shannon entropy analysis** combined with **bigram frequency detection** (real secrets have different character distribution than code identifiers). Detected secrets are replaced with deterministic HMAC tokens (`[HIDDEN:a1b2c3]`) so the same secret always maps to the same token within a bundle -- preserving referential integrity without exposing the underlying value.
+PII-Shield reduces this by detecting high-entropy strings using **Shannon entropy analysis** combined with **bigram frequency detection** (real secrets have different character distribution than code identifiers). Detected values are replaced with deterministic HMAC tokens (`[HIDDEN:a1b2c3]`), so a value written the same way maps to the same token in the diff, the comment, SARIF and the bundle -- preserving referential integrity without exposing the underlying value. Punctuation the engine takes into a match changes the token: an email followed by a full stop, or inside backticks, gets a different token from the same email on its own or in quotes.
 
 ### What PII-Shield Is
 
 [PII-Shield](https://github.com/pii-shield/pii-shield) is a Go project created by [Ilya Ploskovitov](https://github.com/aragossa). This Action runs its WebAssembly build, published as `pii-shield-wasi`, in-process on the runner:
 
 - **Entropy-based secret detection** plus common secret and personal-data formats
-- **Deterministic tokens** -- the same value always produces the same `[HIDDEN:...]` token for a given `pii_shield_salt_fingerprint`
+- **Deterministic tokens** -- for a given `pii_shield_salt_fingerprint`, the same matched text always produces the same `[HIDDEN:...]` token
 - **No network** -- no endpoint, API key or sidecar
 
 ### What It Redacts
 
-Measured with `pii-shield-wasi` 2.1.1, one sample per diff line. These are single examples, not a coverage guarantee: detection depends on the value and the text around it.
+Measured with `pii-shield-wasi` 2.1.1 on synthetic values, three to five per row, one per diff line, on its own and in an assignment. These are samples, not a guarantee of coverage: detection depends on the value and the text around it.
 
 | Sample redacted | Sample not redacted |
 |----------|--------------|
 | GitHub tokens, AWS access keys, `sk_live_` style keys, JWTs | Personal names |
 | Password values in assignments | Phone numbers |
-| Email addresses | Payment card numbers, with or without spaces |
-| US Social Security numbers | IPv4 addresses |
+| Email addresses | US Social Security numbers |
+| Payment card numbers, with or without spaces (four random numbers that pass the Luhn check were; the common test number `4111 1111 1111 1111` was not) | IPv4 addresses |
+| | A password or token inside a URL (`https://user:secret@host`) |
 
 Treat anything in the right-hand column as sent as written. If a diff can carry it, keep `ai_review` off for that repository or remove the value from the diff.
+
+Text reaches the engine one line at a time, and each string value of a bundle or SARIF document on its own, so a match cannot run into the next line and the documents keep their keys, value types and line breaks. On the synthetic emails, card numbers and keys measured, a value was hidden on its own, in single or double quotes, in angle brackets or parentheses, after `key=`, as a JSON string value, before a comma or semicolon, at the end of a line and in a `mailto:` link. Inside backticks or before a full stop, the email, the AWS key ID and the API token measured (one of each) took the punctuation into the token, so the value got a different token than elsewhere; the card number measured (one) kept its token. That card number after `key=`, in a JSON pair or in a URL came back as its usual token plus a second one. A line that comes back as more than one line, or as the engine wrapper's `[PII_SHIELD_DROP` marker, is an engine error, handled by `pii_shield_fail_closed`. In the diff sent for AI review, hunk headers, `index` and mode lines, and the leading `+`, `-` or space of each line within its hunk's line counts are kept (a line beyond the counts of a malformed hunk is redacted whole, so its tag can be lost, but its content is still redacted); file paths in headers go to the engine one segment at a time, and the engine hides many file names (`README.md`, `user_profile.py`) along with any segment that holds personal data.
 
 ### Where PII-Shield Runs in the Pipeline
 

@@ -22,8 +22,8 @@ DELETED, because the property died with the network call:
 
 REWRITTEN here, because only the mechanism moved:
   - Fail-open / fail-closed on engine failure (was: on network failure).
-  - JSON document sanitization: structure preserved, parse errors honoured
-    per fail policy.
+  - JSON document sanitization: structure preserved, engine failures
+    honoured per fail policy.
   - Hash/signature field preservation: MORE load-bearing than before,
     because the in-process engine redacts bare SHA-256 hex on sight, so
     extract-before / reinject-after is the only thing keeping evidence
@@ -177,7 +177,8 @@ class TestPIIShieldJsonSanitization(unittest.TestCase):
     """JSON documents (bundles, SARIF) must come back as structures, and a
     sanitized blob that no longer parses must honour the fail policy.
     Engine behavior is injected at _redact so the parse-error path is
-    reachable deterministically."""
+    reachable deterministically. (Values are redacted one at a time now, so
+    the failure left to inject is a value that gains a line break.)"""
 
     def test_sanitize_json_document_returns_parsed_structure(self):
         """Real engine on purpose, and this test earned it: run against
@@ -194,18 +195,22 @@ class TestPIIShieldJsonSanitization(unittest.TestCase):
         self.assertIsInstance(sanitized, dict)
         self.assertNotIn("alice@example.com", sanitized["message"])
 
-    def test_sanitize_json_document_fail_open_on_parse_error(self):
+    def test_sanitize_json_document_fail_open_on_an_engine_failure(self):
+        """Each value is redacted on its own, so the document cannot stop
+        parsing; the failure left is a value that comes back as more lines
+        than it went in. Fail-open returns the original and says why."""
         client = PIIShieldClient(enabled=True, fail_closed=False)
-        client._redact = lambda _text: "not-json"
+        client._redact = lambda text: text + "\nextra"
         original = {"token": "secret"}
 
         sanitized, result = client.sanitize_json_document(original, purpose="bundle")
         self.assertEqual(sanitized, original)
-        self.assertIn("parse_error", result.to_metadata()["details"])
+        self.assertEqual(result.provider, "passthrough")
+        self.assertIn("engine_error", result.to_metadata()["details"])
 
-    def test_sanitize_json_document_fail_closed_on_parse_error(self):
+    def test_sanitize_json_document_fail_closed_on_an_engine_failure(self):
         client = PIIShieldClient(enabled=True, fail_closed=True)
-        client._redact = lambda _text: "not-json"
+        client._redact = lambda text: text + "\nextra"
 
         with self.assertRaises(PIIShieldError):
             client.sanitize_json_document({"token": "secret"}, purpose="bundle")
@@ -259,12 +264,12 @@ class TestHashFieldPreservation(unittest.TestCase):
         must be stripped BEFORE the text is handed over, not merely restored
         afterwards, because whatever crosses that seam is what gets logged,
         counted, and (in the old world) exfiltrated."""
-        seen = {}
+        seen = []
         client = PIIShieldClient(enabled=True)
         real_redact = client._redact
 
         def capture(text):
-            seen["text"] = text
+            seen.append(text)
             return real_redact(text)
 
         client._redact = capture
@@ -273,7 +278,8 @@ class TestHashFieldPreservation(unittest.TestCase):
             purpose="bundle",
         )
 
-        self.assertNotIn("aabbccdd", seen["text"])
+        self.assertIn("hello world", seen)
+        self.assertFalse([t for t in seen if "aabbccdd" in t])
         self.assertEqual(sanitized["chain_hash"], "sha256:aabbccdd" + "ee" * 28)
 
 

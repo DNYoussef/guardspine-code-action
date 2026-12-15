@@ -20,11 +20,23 @@ def _section(text, heading):
     return text[start: start + len(heading) + (nxt.start() if nxt else len(text))]
 
 
+def _columns(table):
+    rows = [line.split("|")[1:3] for line in table.splitlines()
+            if line.startswith("| ") and not line.startswith("| Sample")]
+    return " ".join(r[0] for r in rows), " ".join(r[1] for r in rows)
+
+
 def test_readme_lists_what_the_engine_does_not_redact():
+    """Each row sits in the column the measurement put it in."""
     table = _section(README, "### What It Redacts")
     assert "| Sample redacted | Sample not redacted |" in table
-    for missed in ("Personal names", "Phone numbers", "Payment card numbers", "IPv4 addresses"):
-        assert missed in table, missed
+    assert "samples, not a guarantee of coverage" in table
+    redacted, missed = _columns(table)
+    for name in ("Personal names", "Phone numbers", "US Social Security numbers", "IPv4 addresses",
+                 "inside a URL"):
+        assert name in missed and name not in redacted, name
+    for name in ("Email addresses", "JWTs", "Payment card numbers"):
+        assert name in redacted and name not in missed, name
 
 
 def test_readme_does_not_promise_blanket_secret_or_pii_removal():
