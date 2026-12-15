@@ -139,6 +139,9 @@ def _init_sanitization_summary(
     details = pii_result.to_metadata().get("details", {})
     return {
         "engine_name": "pii-shield",
+        # Checks the Action ran besides the engine, from each stage's
+        # result; a stage where the engine did not run reports none.
+        "local_checks": [],
         # Set by the WASM client from installed package metadata; "unknown"
         # only when that metadata is unreadable or the engine never ran
         # (passthrough modes). The old schema_version fallback was an
@@ -148,8 +151,8 @@ def _init_sanitization_summary(
         "engine_version": str(details.get("engine_version") or "unknown"),
         # Constant on purpose: the "provider_native" branch keyed on
         # mode == "remote", which no result can report since the HTTP
-        # client was deleted. Redaction is always the engine's
-        # deterministic HMAC tokenization now.
+        # client was deleted. The engine's tokens are deterministic HMACs;
+        # the checks in local_checks use fixed tokens.
         "method": "deterministic_hmac",
         "token_format": "[HIDDEN:<id>]",
         "salt_fingerprint": salt_fingerprint,
@@ -200,6 +203,10 @@ def _record_sanitization_stage(
         "provider": result.provider,
         "text_changed": bool(result.changed),
     }
+
+    for check in result.metadata.get("local_checks", []):
+        if check not in summary["local_checks"]:
+            summary["local_checks"].append(check)
 
     summary["redaction_count"] += int(max(result.redaction_count, 0))
     summary["redactions_by_type"] = _merge_redaction_counts(
@@ -1400,7 +1407,7 @@ _RESTORED_FIELDS = {
     "context": ("repository",),
     "event": ("event_type", "timestamp"),
     "sanitization": (
-        "engine_name", "engine_version", "method", "token_format", "salt_fingerprint",
+        "engine_name", "local_checks", "engine_version", "method", "token_format", "salt_fingerprint",
         "redaction_count", "redactions_by_type", "input_hash", "output_hash",
         "applied_to", "stages", "status",
     ),
@@ -1409,7 +1416,7 @@ _RESTORED_FIELDS = {
         "signal_count", "input_hash", "output_hash",
     ),
     "pii_shield.details": (
-        "engine", "engine_version", "transport", "input_format", "engine_error_type",
+        "engine", "engine_version", "transport", "local_checks", "input_format", "engine_error_type",
     ),
 }
 
