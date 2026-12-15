@@ -830,6 +830,8 @@ required, and nothing being sanitized leaves the runner.
 | `pii_shield_sanitize_bundle` | `true` | Sanitize evidence bundles before writing |
 | `pii_shield_sanitize_sarif` | `true` | Sanitize SARIF output before upload |
 
+Compatibility: the engine takes its settings only from the inputs above. `PII_*` environment variables set in a workflow do not reach the engine, including any that set or enforce a salt; use `pii_shield_salt_fingerprint`. The `pii_safe_regex_list` input is still accepted and still ignored, with a warning.
+
 ### Hash Field Preservation
 
 GuardSpine's own SHA-256 hashes are high-entropy by design -- the exact thing PII-Shield is built to detect. Without special handling, PII-Shield would flag every `content_hash`, `chain_hash`, and `root_hash` in a bundle as a secret.

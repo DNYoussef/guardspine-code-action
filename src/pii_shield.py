@@ -56,6 +56,7 @@ import json
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -109,6 +110,35 @@ def _load_wasm_engine():
             _sys.modules["pii_shield"] = saved_module
         else:
             _sys.modules.pop("pii_shield", None)
+
+
+_ENGINE_BUILD_LOCK = threading.Lock()
+
+
+def _build_engine(shield_cls, config):
+    """Build the engine with an empty environment.
+
+    The engine takes its settings from `config`. The installed wrapper would
+    also hand it every variable of this process (WasiConfig.inherit_env), so
+    while the engine is built the wrapper module's WasiConfig is swapped for
+    one whose inherit_env does nothing. os.environ is never touched; the swap
+    is held under a lock and undone on every path. A wrapper without that
+    module or name makes this raise, an engine failure like any other, rather
+    than build an engine with the environment.
+    """
+    module = sys.modules["pii_shield.scanner"]  # loaded by _load_wasm_engine
+    with _ENGINE_BUILD_LOCK:
+        saved = module.WasiConfig
+
+        class _NoEnvironment(saved):
+            def inherit_env(self) -> None:
+                """The engine is given no variables from the runner."""
+
+        module.WasiConfig = _NoEnvironment
+        try:
+            return shield_cls(config)
+        finally:
+            module.WasiConfig = saved
 
 
 # Retained from the pre-WASM module: these are the hash-field whitelist
@@ -514,7 +544,7 @@ class PIIShieldClient:
         """
         if self._shield is None:
             shield_cls, config_cls = _load_wasm_engine()
-            self._shield = shield_cls(config_cls(
+            self._shield = _build_engine(shield_cls, config_cls(
                 salt=self.salt_fingerprint or None,
                 fail_policy="closed",
             ))
