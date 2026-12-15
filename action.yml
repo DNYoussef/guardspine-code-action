@@ -125,7 +125,7 @@ inputs:
     required: false
     default: 'true'
   pii_shield_sanitize_bundle:
-    description: 'Sanitize evidence bundles with PII-Shield before writing artifacts'
+    description: 'Sanitize evidence bundles with PII-Shield before writing artifacts. The repository name in context.repository stays readable so the bundle can be matched to its project'
     required: false
     default: 'true'
   pii_shield_sanitize_sarif:
