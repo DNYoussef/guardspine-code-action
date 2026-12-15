@@ -22,6 +22,7 @@ def _section(text, heading):
 
 def test_readme_lists_what_the_engine_does_not_redact():
     table = _section(README, "### What It Redacts")
+    assert "| Sample redacted | Sample not redacted |" in table
     for missed in ("Personal names", "Phone numbers", "Payment card numbers", "IPv4 addresses"):
         assert missed in table, missed
 
@@ -56,4 +57,23 @@ def test_fail_open_is_documented_as_unredacted_and_recorded():
     row = re.search(r"(?m)^\| `pii_shield_fail_closed` .*$", README)
     assert row and "unredacted" in row.group(0) and "failed_open" in row.group(0)
     match = re.search(r"pii_shield_fail_closed:\s*\n\s*description:\s*'([^']*)'", ACTION)
-    assert match and "failed_open" in match.group(1)
+    assert match and "failed_open" in match.group(1) and "unredacted" in match.group(1)
+
+
+def test_fail_open_wording_says_remote_mode_still_fails():
+    """sanitize_text raises in remote mode whatever fail_closed says."""
+    row = re.search(r"(?m)^\| `pii_shield_fail_closed` .*$", README).group(0)
+    assert "remote" in row and "fails the run" in row
+    match = re.search(r"pii_shield_fail_closed:\s*\n\s*description:\s*'([^']*)'", ACTION)
+    assert "remote" in match.group(1) and "fails the run" in match.group(1)
+
+
+def test_every_field_the_readme_says_is_preserved_is_preserved():
+    from src.pii_shield import _is_hash_field
+
+    section = _section(README, "### Hash Field Preservation")
+    bullets = [line for line in section.splitlines() if line.startswith("- ")]
+    names = [n for line in bullets for n in re.findall(r"`([^`]+)`", line)]
+    assert names, "no preserved fields listed"
+    for name in names:
+        assert _is_hash_field(name.replace("*", "x")), name

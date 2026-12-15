@@ -90,7 +90,7 @@ jobs:
 pip install guardspine-verify && guardspine-verify .guardspine/bundles/*.json
 ```
 
-> **Troubleshooting**: Missing artifact? Ensure `bundle_dir` matches upload path. Hard fail on L4? Set `fail_on_high_risk: false` (default). No AI review? It is off by default; set `ai_review: true` and configure an API key or `ollama_host`. PII-Shield failing? It runs in-process (no endpoint to check); set `pii_shield_fail_closed: false` for advisory mode.
+> **Troubleshooting**: Missing artifact? Ensure `bundle_dir` matches upload path. Hard fail on L4? Set `fail_on_high_risk: false` (default). No AI review? It is off by default; set `ai_review: true` and configure an API key or `ollama_host`. PII-Shield failing? It runs in-process (no endpoint to check). `pii_shield_fail_closed: false` lets the run continue with the text unredacted, recorded in the bundle as `failed_open`; in `remote` mode an engine exception still fails the run.
 
 ---
 
@@ -584,9 +584,10 @@ steps:
 
 Bundles follow the [guardspine-spec](https://github.com/DNYoussef/guardspine-spec) v0.2.0/v0.2.1.
 When PII-Shield is enabled, bundles include a `sanitization` attestation block (v0.2.1).
-Its `stages` map records, for each stage, which engine ran and whether it changed the text;
-a stage that let text through unredacted (`pii_shield_fail_closed: false`) is recorded as
-`method: none`, `status: failed_open`.
+Its `stages` map records, for each stage (AI prompt, PR comment, SARIF, evidence bundle),
+which engine ran and whether it changed the text. A stage that let text through unredacted
+(`pii_shield_fail_closed: false`) is recorded as `method: none`, `status: failed_open`.
+In mode `remote` an engine exception fails the run instead.
 For backward compatibility, legacy `events` + `hash_chain` fields are still emitted:
 
 ```json
@@ -762,9 +763,9 @@ PII-Shield reduces this by detecting high-entropy strings using **Shannon entrop
 
 ### What It Redacts
 
-Measured with `pii-shield-wasi` 2.1.1, one sample per diff line:
+Measured with `pii-shield-wasi` 2.1.1, one sample per diff line. These are single examples, not a coverage guarantee: detection depends on the value and the text around it.
 
-| Redacted | Not redacted |
+| Sample redacted | Sample not redacted |
 |----------|--------------|
 | GitHub tokens, AWS access keys, `sk_live_` style keys, JWTs | Personal names |
 | Password values in assignments | Phone numbers |
@@ -791,7 +792,7 @@ PR Diff (raw)
         +-- SARIF output (sanitized)
 ```
 
-The raw diff is **never** modified. PII-Shield operates on copies sent to AI models and external outputs. The evidence bundle hash chain covers the sanitized content, so verification remains valid.
+The raw diff is **never** modified. PII-Shield operates on copies sent to AI models and external outputs. After redacting the evidence bundle, the Action rebuilds its event hashes, items and immutability proof from the redacted content and re-seals it (re-signing when `attestation_key` is set), so the saved bundle passes the Action's `verify_bundle_chain` and guardspine-kernel's `verify_bundle`. The chain covers the redacted content, not the original.
 
 ### PII-Shield Configuration
 
@@ -821,7 +822,7 @@ required, and nothing being sanitized leaves the runner.
 | `pii_shield_api_key` | `""` | Deprecated, ignored. There is no endpoint to authenticate to |
 | `pii_shield_timeout` | `5` | Deprecated, ignored. There is no HTTP request to time out |
 | `pii_shield_salt_fingerprint` | `sha256:00000000` | Key for the deterministic `[HIDDEN:...]` tokens; recorded in the bundle's `sanitization` block |
-| `pii_shield_fail_closed` | `true` | Fail the action if sanitization errors occur. With `false` the run continues with the text unredacted, and the bundle records `method: none`, `status: failed_open` |
+| `pii_shield_fail_closed` | `true` | Fail the action if sanitization errors occur. With `false`, a stage the engine could not redact continues unredacted and the bundle records `method: none`, `status: failed_open`; in mode `remote` an engine exception still fails the run |
 | `pii_shield_sanitize_comments` | `true` | Sanitize PR comments before posting |
 | `pii_shield_sanitize_bundle` | `true` | Sanitize evidence bundles before writing |
 | `pii_shield_sanitize_sarif` | `true` | Sanitize SARIF output before upload |
@@ -830,13 +831,12 @@ required, and nothing being sanitized leaves the runner.
 
 GuardSpine's own SHA-256 hashes are high-entropy by design -- the exact thing PII-Shield is built to detect. Without special handling, PII-Shield would flag every `content_hash`, `chain_hash`, and `root_hash` in a bundle as a secret.
 
-GuardSpine Code solves this by automatically extracting hash fields before sanitization and reinjecting them after. Fields matching these patterns are preserved:
+GuardSpine Code extracts these fields before sanitization and puts them back after:
 
-- `*_hash`, `*_digest`, `*_checksum`, `*_hmac`, `*_signature`
-- `root_hash`, `chain_hash`, `content_hash`, `previous_hash`, `diff_hash`
-- `signature_value`, `signed_hash`
+- any field whose name ends in `_hash` (`content_hash`, `chain_hash`, `root_hash`, `diff_hash`, ...)
+- `signature_value`, `public_key_id`, `final_hash`
 
-This means PII-Shield focuses on actual secrets in content fields while leaving the cryptographic structure intact.
+Other values can be redacted too, including identifiers such as an event's `actor`. In an evidence bundle the event type, timestamp and the bundle's own `pii_shield` and `sanitization` blocks are put back after sanitization, and the event hashes, items, proof and seal are rebuilt, so the bundle still verifies.
 
 ### Use One Salt Value Across Services
 
@@ -887,7 +887,7 @@ A: No. AI-generated findings are marked as opinions (non-provable). They can tri
 A: Diffs are analyzed locally in the GitHub runner. AI features (optional) send diffs to your configured AI provider. Enable [PII-Shield](#pii-shield-integration) to redact common secret formats and some personal data before diffs reach the provider; see [What It Redacts](#what-it-redacts).
 
 **Q: Do I need PII-Shield?**
-A: If you use AI review (OpenRouter, Anthropic, OpenAI), PII-Shield redacts the formats listed under [What It Redacts](#what-it-redacts) before diffs reach third-party APIs. If you only use Ollama (local), PII-Shield still sanitizes evidence bundles that may be stored long-term or shared with auditors. It is optional but strongly recommended for production.
+A: If you use AI review (OpenRouter, Anthropic, OpenAI), PII-Shield redacts what it detects before diffs reach third-party APIs. [What It Redacts](#what-it-redacts) shows sampled examples of what it caught and missed; it is not a coverage guarantee. If you only use Ollama (local), PII-Shield still sanitizes evidence bundles that may be stored long-term or shared with auditors. It is optional but strongly recommended for production.
 
 **Q: How long should I keep bundles?**
 A: SOC 2 typically requires 1 year, HIPAA 6 years, PCI-DSS varies. Consult your compliance team.
