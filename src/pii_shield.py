@@ -43,7 +43,7 @@ import hashlib
 import json
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 
@@ -371,7 +371,13 @@ class PIIShieldClient:
                     # "remote_error" was the HTTP-era key name; renamed so an
                     # auditor reading a bundle is not sent hunting for a
                     # network hop that does not exist.
-                    metadata={"warning": "PII-Shield engine failed; running fail-open passthrough", "engine_error": engine_error},
+                    # engine_error is free text; engine_error_type is the
+                    # bounded part, the one the bundle keeps verbatim.
+                    metadata={
+                        "warning": "PII-Shield engine failed; running fail-open passthrough",
+                        "engine_error": engine_error,
+                        "engine_error_type": type(exc).__name__,
+                    },
                 )
 
         # mode == "local" -- the only value left after auto/remote above,
@@ -453,8 +459,16 @@ class PIIShieldClient:
                 raise PIIShieldError(
                     f"PII-Shield returned non-JSON sanitized content for {purpose}: {exc}"
                 ) from exc
+            # The raw document goes back, so report it as a passthrough.
             enriched = self._with_extra_metadata(
-                result,
+                replace(
+                    result,
+                    provider="passthrough",
+                    changed=False,
+                    redaction_count=0,
+                    redactions_by_type={},
+                    output_hash=result.input_hash,
+                ),
                 {
                     "parse_error": str(exc),
                     "warning": f"sanitized {purpose} content was not valid JSON; fail-open passthrough",

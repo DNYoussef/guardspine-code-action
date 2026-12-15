@@ -371,12 +371,9 @@ def test_stripping_the_seal_from_a_bundle_with_human_review_is_rejected():
     assert not ok and "downgrade" in reason
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known defect, also on main without approvals: sanitizing a finished bundle "
-    "rewrites sealed fields, and re-sealing doesn't rebuild the chain. Needs "
-    "sanitizing before the bundle is built, as a separate change."
-))
 def test_real_pii_engine_leaves_a_sealed_approval_verifiable():
+    """Sanitizing a finished bundle rewrites hashed fields; re-sealing
+    rebuilds the chain from the content as it now stands."""
     client = PIIShieldClient(enabled=True, mode="remote")
     approval = {"login": "alice", "review_id": 55, "commit_sha": "a" * 40,
                 "approved_at": "2026-11-06T12:00:00+00:00"}

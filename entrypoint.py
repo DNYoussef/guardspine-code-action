@@ -9,6 +9,7 @@ GuardSpine CodeGuard GitHub Action Entrypoint
 Analyzes PR diffs, evaluates risk, and generates evidence bundles.
 """
 
+import copy
 import json
 import os
 import sys
@@ -157,8 +158,31 @@ def _init_sanitization_summary(
         "input_hash": pii_result.input_hash,
         "output_hash": pii_result.output_hash,
         "applied_to": [],
+        # Per stage: which engine ran ("pii-shield-wasi", or "passthrough"
+        # / "none" when nothing redacted) and whether it changed the text.
+        # The summary fields above aggregate; this says what happened where.
+        "stages": {},
         "status": "none",
     }
+
+
+def _mark_failed_open(summary: dict[str, Any] | None, stage: str) -> None:
+    """Record that a stage failed open (fail_closed off): its output may be unredacted.
+
+    Sticky: a later stage that does redact cannot hide it.
+    """
+    print(
+        f"::warning::PII-Shield redaction failed open for {stage}: "
+        "output may contain unredacted content"
+    )
+    if summary is None:
+        return
+    if stage not in summary["applied_to"]:
+        summary["applied_to"].append(stage)
+    # An exception path has no result: nothing ran and nothing changed.
+    summary["stages"].setdefault(stage, {"mode": "none", "provider": "none", "text_changed": False})
+    summary["method"] = "none"
+    summary["status"] = "failed_open"
 
 
 def _record_sanitization_stage(
@@ -171,13 +195,22 @@ def _record_sanitization_stage(
 
     if stage not in summary["applied_to"]:
         summary["applied_to"].append(stage)
+    summary["stages"][stage] = {
+        "mode": result.mode,
+        "provider": result.provider,
+        "text_changed": bool(result.changed),
+    }
 
     summary["redaction_count"] += int(max(result.redaction_count, 0))
     summary["redactions_by_type"] = _merge_redaction_counts(
         summary.get("redactions_by_type", {}),
         result.redactions_by_type,
     )
-    if result.changed:
+    if result.provider == "passthrough":
+        _mark_failed_open(summary, stage)
+    elif summary["status"] == "failed_open":
+        pass
+    elif result.changed:
         summary["status"] = "sanitized"
     elif summary["status"] == "none" and result.redaction_count > 0:
         summary["status"] = "partial"
@@ -657,7 +690,7 @@ def main():
                     f"::notice::PII-Shield redacted {pii_shield_result.redaction_count} "
                     f"match(es) for AI review input"
                 )
-            else:
+            elif pii_shield_result.provider != "passthrough":
                 print("::notice::PII-Shield enabled; no redactable content detected")
         except PIIShieldError as exc:
             print(f"::error::PII-Shield failed in fail-closed mode: {exc}")
@@ -739,7 +772,7 @@ def main():
             pii_shield_result.to_sensitive_zones(),
         )
         if sanitization_summary:
-            analysis["sanitization"] = dict(sanitization_summary)
+            analysis["sanitization"] = copy.deepcopy(sanitization_summary)
     else:
         analysis["pii_shield"] = {"enabled": False}
     print(f"Files changed: {analysis['files_changed']}")
@@ -864,6 +897,7 @@ def main():
                 print(f"::warning::PII-Shield error in comment sanitization: {exc}")
                 if pii_shield_fail_closed:
                     sys.exit(1)
+                _mark_failed_open(sanitization_summary, "pr_comment")
         if not ai_review:
             comment_body += (
                 "\n\n> AI review is off (`ai_review: false`), so this card reflects "
@@ -875,6 +909,51 @@ def main():
         except Exception as exc:
             print(f"::warning::Failed to post PR comment (check GITHUB_TOKEN permissions): {exc}")
             print("::warning::Ensure workflow has 'permissions: pull-requests: write'")
+        print("::endgroup::")
+
+    # SARIF before the bundle: its redaction outcome belongs in the bundle's
+    # sanitization block, which is final once the bundle is sealed.
+    # The SAME predicate the exporter uses. Gating on `findings` meant an
+    # availability-only set still generated a SARIF document that the
+    # exporter then emptied, uploading zero results with
+    # executionSuccessful true -- how code scanning is told to close
+    # existing alerts. A reviewer outage must not close a customer's alerts.
+    sarif_findings = [f for f in findings if is_policy_finding(f)]
+    if upload_sarif and sarif_findings:
+        print("::group::Generating SARIF report")
+        exporter = SARIFExporter()
+        sarif = exporter.export(findings, github_repository, github_sha)
+        if pii_shield_enabled and pii_shield_sanitize_sarif:
+            try:
+                sarif, sarif_result = pii_client.sanitize_json_document(
+                    sarif,
+                    purpose="sarif",
+                )
+                sanitization_summary = _record_sanitization_stage(
+                    sanitization_summary,
+                    "sarif",
+                    sarif_result,
+                )
+                if sarif_result.changed:
+                    print(
+                        f"::notice::PII-Shield redacted {sarif_result.redaction_count} "
+                        f"match(es) in SARIF output"
+                    )
+            except PIIShieldError as exc:
+                print(f"::error::PII-Shield failed while sanitizing SARIF output: {exc}")
+                sys.exit(1)
+            except Exception as exc:
+                print(f"::warning::PII-Shield error in SARIF sanitization: {exc}")
+                if pii_shield_fail_closed:
+                    sys.exit(1)
+                _mark_failed_open(sanitization_summary, "sarif")
+        sarif_path = Path(get_env("GITHUB_WORKSPACE", ".")) / "guardspine-results.sarif"
+
+        with open(sarif_path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(sarif, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+
+        print(f"SARIF saved: {sarif_path}")
         print("::endgroup::")
 
     # Generate evidence bundle
@@ -919,7 +998,7 @@ def main():
             f"approvals:{approval_ids}" if approval_ids else "",
         ) if part)
         if sanitization_summary:
-            analysis["sanitization"] = dict(sanitization_summary)
+            analysis["sanitization"] = copy.deepcopy(sanitization_summary)
         bundle = generator.create_bundle(
             pr=pr,
             analysis=analysis,
@@ -934,11 +1013,6 @@ def main():
             human_review={"status": human_review_status, "analyzed_head": analyzed_head},
         )
 
-        if sanitization_summary:
-            bundle["sanitization"] = dict(sanitization_summary)
-            if isinstance(bundle.get("analysis_snapshot"), dict):
-                bundle["analysis_snapshot"]["sanitization"] = dict(sanitization_summary)
-
         if pii_shield_enabled and pii_shield_sanitize_bundle:
             try:
                 unsanitized_bundle = bundle
@@ -947,6 +1021,7 @@ def main():
                     purpose="evidence_bundle",
                 )
                 _restore_approval_records(bundle, unsanitized_bundle)
+                _restore_redaction_records(bundle, unsanitized_bundle)
                 sanitization_summary = _record_sanitization_stage(
                     sanitization_summary,
                     "evidence_bundle",
@@ -964,11 +1039,20 @@ def main():
                 print(f"::warning::PII-Shield error in bundle sanitization: {exc}")
                 if pii_shield_fail_closed:
                     sys.exit(1)
+                _mark_failed_open(sanitization_summary, "evidence_bundle")
+
+        # Every stage has run (SARIF included), so this is the final summary.
+        # The analysis event keeps its own snapshot, taken when it was built.
+        if sanitization_summary:
+            bundle["sanitization"] = copy.deepcopy(sanitization_summary)
+            if isinstance(bundle.get("analysis_snapshot"), dict):
+                bundle["analysis_snapshot"]["sanitization"] = copy.deepcopy(sanitization_summary)
 
         # The bundle was mutated after create_bundle stamped it (sanitization +
-        # optional PII redaction above); re-seal so bundle_hash matches the FINAL
-        # saved bytes -- and RE-SIGN with the same key so a signed artifact stays
-        # signed (seal_bundle refuses to silently drop a signature).
+        # optional PII redaction above); re-seal so the event chain, items,
+        # proof and bundle_hash match the FINAL saved bytes -- and RE-SIGN with
+        # the same key so a signed artifact stays signed (seal_bundle refuses
+        # to silently drop a signature).
         generator.seal_bundle(bundle, attestation_key=attestation_key, attestation_key_id=attestation_key_id)
 
         # Save bundle
@@ -1018,49 +1102,6 @@ def main():
 
         # Upload as artifact
         print(f"::notice::Evidence bundle generated: {relative_bundle}")
-
-    # Upload SARIF if requested
-    # The SAME predicate the exporter uses. Gating on `findings` meant an
-    # availability-only set still generated a SARIF document that the
-    # exporter then emptied, uploading zero results with
-    # executionSuccessful true -- how code scanning is told to close
-    # existing alerts. A reviewer outage must not close a customer's alerts.
-    sarif_findings = [f for f in findings if is_policy_finding(f)]
-    if upload_sarif and sarif_findings:
-        print("::group::Generating SARIF report")
-        exporter = SARIFExporter()
-        sarif = exporter.export(findings, github_repository, github_sha)
-        if pii_shield_enabled and pii_shield_sanitize_sarif:
-            try:
-                sarif, sarif_result = pii_client.sanitize_json_document(
-                    sarif,
-                    purpose="sarif",
-                )
-                sanitization_summary = _record_sanitization_stage(
-                    sanitization_summary,
-                    "sarif",
-                    sarif_result,
-                )
-                if sarif_result.changed:
-                    print(
-                        f"::notice::PII-Shield redacted {sarif_result.redaction_count} "
-                        f"match(es) in SARIF output"
-                    )
-            except PIIShieldError as exc:
-                print(f"::error::PII-Shield failed while sanitizing SARIF output: {exc}")
-                sys.exit(1)
-            except Exception as exc:
-                print(f"::warning::PII-Shield error in SARIF sanitization: {exc}")
-                if pii_shield_fail_closed:
-                    sys.exit(1)
-        sarif_path = Path(get_env("GITHUB_WORKSPACE", ".")) / "guardspine-results.sarif"
-
-        with open(sarif_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(sarif, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-
-        print(f"SARIF saved: {sarif_path}")
-        print("::endgroup::")
 
     # Sync approval record to GuardSpine backend (triggers Slack + escalation)
     if guardspine_api_url and guardspine_api_key and generate_bundle and bundle_path:
@@ -1259,6 +1300,64 @@ def _restore_approval_records(sanitized: dict, original: dict) -> None:
         for index, record in enumerate(original.get(key) or []):
             if event_of(record).get("event_type") == "approval_granted":
                 sanitized[key][index] = record
+
+
+# What _restore_redaction_records puts back after the bundle stage. Each field
+# is written by this Action from a constant, an enum, a counter, a hash, a
+# stage name, the engine's package version or the configured
+# pii_shield_salt_fingerprint -- never from diff text or an exception message.
+# Anything not listed (engine_error, the event actor, titles) keeps whatever
+# the bundle stage made of it.
+_RESTORED_FIELDS = {
+    # bundle_id is a uuid5 of repository/PR/commit; created_at is the run's
+    # clock. The real engine has been seen hiding created_at.
+    "bundle": ("bundle_id", "created_at"),
+    "event": ("event_type", "timestamp"),
+    "sanitization": (
+        "engine_name", "engine_version", "method", "token_format", "salt_fingerprint",
+        "redaction_count", "redactions_by_type", "input_hash", "output_hash",
+        "applied_to", "stages", "status",
+    ),
+    "pii_shield": (
+        "enabled", "mode", "provider", "changed", "redaction_count",
+        "signal_count", "input_hash", "output_hash",
+    ),
+    "pii_shield.details": (
+        "engine", "engine_version", "transport", "input_format", "engine_error_type",
+    ),
+}
+
+
+def _restore_fields(target: Any, source: Any, kind: str) -> None:
+    if isinstance(target, dict) and isinstance(source, dict):
+        for key in _RESTORED_FIELDS[kind]:
+            if key in source:
+                target[key] = source[key]
+
+
+def _restore_redaction_records(sanitized: dict, original: dict) -> None:
+    """Put back what the Action wrote about itself after PII sanitization.
+
+    The engine reads the whole bundle as text, so it can hide parts of the
+    redaction attestation (the engine name, the salt) and of the event
+    structure (an event_type such as "pr_submitted"). Only the bounded fields
+    in _RESTORED_FIELDS come back.
+    """
+    def blocks(bundle):
+        events = bundle.get("events") or []
+        return [bundle, bundle.get("analysis_snapshot") or {},
+                *(e.get("data") or {} for e in events)]
+
+    _restore_fields(sanitized, original, "bundle")
+    for s, o in zip(sanitized.get("events") or [], original.get("events") or []):
+        _restore_fields(s, o, "event")
+    for s, o in zip(blocks(sanitized), blocks(original)):
+        if not (isinstance(s, dict) and isinstance(o, dict)):
+            continue
+        _restore_fields(s.get("sanitization"), o.get("sanitization"), "sanitization")
+        _restore_fields(s.get("pii_shield"), o.get("pii_shield"), "pii_shield")
+        _restore_fields((s.get("pii_shield") or {}).get("details"),
+                        (o.get("pii_shield") or {}).get("details"), "pii_shield.details")
 
 
 def collect_human_approvals(

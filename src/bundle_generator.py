@@ -355,6 +355,11 @@ class BundleGenerator:
             )
         # Re-sign from scratch: a stale signature over pre-mutation bytes is invalid.
         bundle["signatures"] = []
+        # Event content may have changed since create_bundle hashed it (PII
+        # redaction of the finished bundle). Rehash from the content as it now
+        # stands, or the saved bundle fails its own chain check.
+        if bundle.get("events"):
+            self._rebuild_chain(bundle)
         # Keyless whole-bundle seal: any byte change in ANY field changes this.
         # Covers summary/analysis_snapshot/context/sanitization, which the
         # per-item root_hash does not. Recomputable by anyone -- tamper-evidence,
@@ -370,6 +375,26 @@ class BundleGenerator:
                 )
             )
         return bundle
+
+    def _rebuild_chain(self, bundle: dict) -> None:
+        """Recompute event hashes, hash_chain, items and immutability_proof
+        from bundle["events"], the same way create_bundle builds them."""
+        self.events = [
+            BundleEvent(e["event_type"], e["timestamp"], e["actor"], e["data"])
+            for e in bundle["events"]
+        ]
+        previous_hash = ""
+        for event in self.events:
+            previous_hash = event.compute_hash(previous_hash)
+        items = self._build_v020_items()
+        bundle["events"] = [self._event_to_dict(e) for e in self.events]
+        bundle["hash_chain"] = {
+            "algorithm": "sha256",
+            "final_hash": previous_hash,
+            "event_count": len(self.events),
+        }
+        bundle["items"] = items
+        bundle["immutability_proof"] = self._build_v020_proof(items)
 
     @staticmethod
     def _compute_bundle_hash(bundle: dict) -> str:
