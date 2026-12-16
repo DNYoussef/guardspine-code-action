@@ -325,7 +325,7 @@ Requires `contents: write` permission on the workflow.
 | `fail_on_high_risk` | Block merge if over threshold (exit 1) | `false` |
 | `rubrics_dir` | Directory containing rubric YAML files | `.guardspine/rubrics` |
 | `risk_policy` | Path to YAML that overrides risk patterns/thresholds | - |
-| `bundle_dir` | Directory to write evidence bundles | `.guardspine/bundles` |
+| `bundle_dir` | Directory to write evidence bundles. Output files inside the workspace (this directory and `guardspine-results.sarif`) are not written through links; the run stops with an error if a path has one | `.guardspine/bundles` |
 | `decision_policy` | Decision engine policy: standard, strict, advisory, or path to custom YAML | `standard` |
 | `deliberate` | Enable deliberation (multi-round cross-checking between AI models) | `false` |
 | `auto_merge` | Auto-merge clean PRs (decision=merge, tier below threshold) | `false` |

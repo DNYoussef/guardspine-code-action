@@ -63,6 +63,34 @@ def resolve_path(raw: Optional[str], workspace: Path) -> Optional[Path]:
     return candidate
 
 
+def refuse_linked_output(path: Path, workspace: Path) -> None:
+    """Stop the run if writing *path* would go through a link inside the
+    workspace.
+
+    The workspace holds the checked-out code, so an output file is written
+    there only through real directories. Each prefix of the path is checked
+    as it will be opened, ".." included, so a link is caught before a ".."
+    after it could step back out. A prefix is only normalised to decide
+    whether it lies inside the workspace; one outside is the workflow's
+    choice and is not checked.
+    """
+    part = Path(path.parts[0])
+    for name in path.parts[1:]:
+        part = part / name
+        try:
+            Path(os.path.normpath(part)).relative_to(workspace)
+        except ValueError:
+            continue
+        # is_junction exists from Python 3.12; junctions exist only on Windows.
+        if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
+            print(
+                f"::error::{path} would be written through {part}, which is a link; "
+                "output files inside the workspace are not written through links. "
+                "This output file was not written."
+            )
+            sys.exit(1)
+
+
 def resolve_existing_file(
     raw: Optional[str],
     bases: list[Path],
@@ -1032,7 +1060,8 @@ def main():
                 if pii_shield_fail_closed:
                     sys.exit(1)
                 _mark_failed_open(sanitization_summary, "sarif")
-        sarif_path = Path(get_env("GITHUB_WORKSPACE", ".")) / "guardspine-results.sarif"
+        sarif_path = workspace / "guardspine-results.sarif"
+        refuse_linked_output(sarif_path, workspace)
 
         with open(sarif_path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(sarif, f, indent=2, ensure_ascii=False)
@@ -1141,8 +1170,9 @@ def main():
         generator.seal_bundle(bundle, attestation_key=attestation_key, attestation_key_id=attestation_key_id)
 
         # Save bundle
-        bundle_dir.mkdir(parents=True, exist_ok=True)
         bundle_path = bundle_dir / f"bundle-pr{pr_number}-{github_sha[:7]}.json"
+        refuse_linked_output(bundle_path, workspace)
+        bundle_dir.mkdir(parents=True, exist_ok=True)
 
         with open(bundle_path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(bundle, f, indent=2, sort_keys=True, ensure_ascii=False, default=str)
