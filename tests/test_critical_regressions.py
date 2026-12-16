@@ -412,6 +412,9 @@ class TestDecisionPolicyResolutionRegression(unittest.TestCase):
                     "INPUT_AUTO_MERGE": "false",
                     "INPUT_DECISION_POLICY": "custom-policy.yaml",
                     "STUB_DIFF_PATH": "unused.patch",
+                    # CI itself may run on a pull request: not this run.
+                    "GITHUB_BASE_REF": "",
+                    "GITHUB_EVENT_NAME": "",
                 },
                 clear=False,
             ):
