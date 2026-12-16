@@ -56,6 +56,7 @@ import json
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -111,6 +112,35 @@ def _load_wasm_engine():
             _sys.modules.pop("pii_shield", None)
 
 
+_ENGINE_BUILD_LOCK = threading.Lock()
+
+
+def _build_engine(shield_cls, config):
+    """Build the engine with an empty environment.
+
+    The engine takes its settings from `config`. The installed wrapper would
+    also hand it every variable of this process (WasiConfig.inherit_env), so
+    while the engine is built the wrapper module's WasiConfig is swapped for
+    one whose inherit_env does nothing. os.environ is never touched; the swap
+    is held under a lock and undone on every path. A wrapper without that
+    module or name makes this raise, an engine failure like any other, rather
+    than build an engine with the environment.
+    """
+    module = sys.modules["pii_shield.scanner"]  # loaded by _load_wasm_engine
+    with _ENGINE_BUILD_LOCK:
+        saved = module.WasiConfig
+
+        class _NoEnvironment(saved):
+            def inherit_env(self) -> None:
+                """The engine is given no variables from the runner."""
+
+        module.WasiConfig = _NoEnvironment
+        try:
+            return shield_cls(config)
+        finally:
+            module.WasiConfig = saved
+
+
 # Retained from the pre-WASM module: these are the hash-field whitelist
 # and the safe-regex default, neither of which had anything to do with
 # the deleted HTTP transport. They were caught in the same block only
@@ -150,6 +180,38 @@ _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _DROP_MARK = "[PII_SHIELD_DROP"
 _DROP_SENTINEL = "[PII_SHIELD_DROP: FATAL_ERROR]"
 _TOKEN_MARK = "[HIDDEN"
+
+# US Social Security numbers, which pii-shield-wasi 2.1.1 almost never
+# hides on a diff line. This module hides them itself, in every line before
+# the engine sees it (the engine could take part of a number into one of
+# its own tokens and leave the rest), so only while the shield is on:
+# - three, two and four digits joined by one separator used twice, a dash
+#   or a space ("123-45-6789", "123 45 6789"), not touching a letter or
+#   digit, and not one link of a longer chain of digit groups ("1-123-45-
+#   6789", "12 123 45 6789 3"). Every area number counts (000, 666 and
+#   9xx too): 9xx is the ITIN range, and hiding only issuable numbers kept
+#   no ordinary value that this rule hides.
+# - nine digits written together only when the same line names them (ssn,
+#   ITIN, social security, tax id, taxpayer). Without a name on the line,
+#   nine digits are as often an id, a time, a phone number or a size.
+# Each number found is replaced by the fixed token [HIDDEN:ssn]: every
+# number gets the same one, so it carries nothing about the value. The
+# number is always hidden, but when it touches something the engine hides
+# too (an email address, say), the engine's token can cover ours or cut
+# into it.
+_START, _END = r"(?<!\w)(?<!\d[- ])", r"(?![- ]\d)(?!\w)"
+_SSN = re.compile(_START + r"\d{3}([- ])\d{2}\1\d{4}" + _END)
+_SSN_NAMED = re.compile(r"(?i)(?<![a-z])(?:ssn|itin|social.?security|tax.?id|taxpayer)(?![a-z])")
+_NINE_DIGITS = re.compile(_START + r"\d{9}" + _END)
+_SSN_TOKEN = "[HIDDEN:ssn]"
+
+
+def _hide_ssn(line: str) -> str:
+    """*line* with SSNs hidden. The name is looked for in *line* as given,
+    not in the result, which holds the token's own "ssn"."""
+    out = _SSN.sub(_SSN_TOKEN, line)
+    return _NINE_DIGITS.sub(_SSN_TOKEN, out) if _SSN_NAMED.search(line) else out
+
 
 # Unified-diff structure that must reach the reader intact. Only lines that
 # match these exactly (digits, hex, fixed words) skip the engine.
@@ -252,6 +314,7 @@ class PIIShieldClient:
         self.fail_closed = fail_closed
         self.salt_fingerprint = salt_fingerprint
         self._shield = None  # one engine per client, built on first use
+        self._ssn_ran = False  # the SSN check saw text in this call
         # PII-Shield v1.2.0+: JSON array of {"pattern": ..., "name": ...} objects
         # that bypass entropy detection entirely (replaces entropy threshold tuning).
         # Default: whitelist SHA-256 hex strings in _hash fields so that
@@ -444,6 +507,7 @@ class PIIShieldClient:
                 return out
             return node
 
+        self._ssn_ran = False
         try:
             sanitized = walk(work)
         except Exception as exc:
@@ -514,25 +578,29 @@ class PIIShieldClient:
         """
         if self._shield is None:
             shield_cls, config_cls = _load_wasm_engine()
-            self._shield = shield_cls(config_cls(
+            self._shield = _build_engine(shield_cls, config_cls(
                 salt=self.salt_fingerprint or None,
                 fail_policy="closed",
             ))
         return self._shield.redact(line)
 
     def _redact_line(self, line: str) -> str:
-        """One line through the engine, refused if it came back as the drop
-        sentinel. Checked here, per line, because only here can a dropped
-        line be told from one that held the sentinel text to begin with.
-        A line break in the answer is caught by _redact_checked."""
+        """One line through the SSN check (_hide_ssn), then the engine,
+        refused if the engine's answer came back as the drop sentinel.
+        Checked here, per line, against the text the engine was given,
+        because only here can a dropped line be told from one that held the
+        sentinel text to begin with. A line break in the answer is caught
+        by _redact_checked."""
         if not line.strip():
             return line
-        out = self._engine_redact(line)
+        sent = _hide_ssn(line)
+        out = self._engine_redact(sent)
         if not isinstance(out, str):
             raise RuntimeError("the engine returned no text")
-        if ((out == _DROP_SENTINEL and line != _DROP_SENTINEL)
-                or out.count(_DROP_MARK) > line.count(_DROP_MARK)):
+        if ((out == _DROP_SENTINEL and sent != _DROP_SENTINEL)
+                or out.count(_DROP_MARK) > sent.count(_DROP_MARK)):
             raise RuntimeError("the engine dropped a line (PII_SHIELD_DROP)")
+        self._ssn_ran = True
         return out
 
     def _redact(self, text: str) -> str:
@@ -600,10 +668,13 @@ class PIIShieldClient:
                 return line
             header = _DIFF_PATH_LINE.match(line)
             if header:
+                # The SSN check sees the whole path before it is split:
+                # split on spaces, a spaced number would reach it in pieces.
+                paths = _hide_ssn(header.group(2))
                 return header.group(1) + "".join(
                     part if not part or _PATH_SEPARATOR.fullmatch(part)
                     else self._redact_checked(part)
-                    for part in _PATH_SEPARATOR.split(header.group(2))
+                    for part in _PATH_SEPARATOR.split(paths)
                 )
             return self._redact_checked(line)
 
@@ -615,8 +686,7 @@ class PIIShieldClient:
         out.append(one(diff[pos:]))
         return "".join(out)
 
-    @staticmethod
-    def _engine_metadata(input_format: str) -> dict[str, Any]:
+    def _engine_metadata(self, input_format: str) -> dict[str, Any]:
         return {
             "input_format": input_format,
             "engine": "wasm",
@@ -624,6 +694,9 @@ class PIIShieldClient:
             # the sanitization summary then reports "unknown".
             **({"engine_version": v} if (v := _engine_version()) else {}),
             "transport": "in-process",
+            # Checks this module ran besides the engine, on this call: none
+            # when no text reached them (empty, blank or structure only).
+            "local_checks": ["us_ssn"] if self._ssn_ran else [],
         }
 
     def _sanitize_via_wasm(
@@ -642,6 +715,7 @@ class PIIShieldClient:
         means upstream fixes arrive by version bump instead of by copying a
         binary.
         """
+        self._ssn_ran = False
         try:
             if input_format == "diff":
                 sanitized = self._redact_diff(text)

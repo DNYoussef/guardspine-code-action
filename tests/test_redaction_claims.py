@@ -32,11 +32,18 @@ def test_readme_lists_what_the_engine_does_not_redact():
     assert "| Sample redacted | Sample not redacted |" in table
     assert "samples, not a guarantee of coverage" in table
     redacted, missed = _columns(table)
-    for name in ("Personal names", "Phone numbers", "US Social Security numbers", "IPv4 addresses",
-                 "inside a URL"):
+    for name in ("Personal names", "Phone numbers", "IPv4 addresses", "inside a URL"):
         assert name in missed and name not in redacted, name
     for name in ("Email addresses", "JWTs", "Payment card numbers"):
         assert name in redacted and name not in missed, name
+    # SSNs are hidden by the Action's own check, not the engine: kept out of
+    # the engine table, and described with what it leaves as written.
+    assert "Social Security" not in redacted + missed
+    ssn = next(p for p in table.split("\n\n") if p.startswith("US Social Security numbers"))
+    for phrase in ("not by the engine", "`123-45-6789`, `123 45 6789`", "`[HIDDEN:ssn]`",
+                   "`local_checks`", "does not name them are sent as written",
+                   "separators must match", "different lines are not linked", "longer chain of digit groups"):
+        assert phrase in ssn, phrase
 
 
 def test_readme_does_not_promise_blanket_secret_or_pii_removal():

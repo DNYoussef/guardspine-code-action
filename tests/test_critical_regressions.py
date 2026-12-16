@@ -347,10 +347,13 @@ class TestRuntimeSecurityRegressions(unittest.TestCase):
 
 class TestDecisionPolicyResolutionRegression(unittest.TestCase):
     def test_main_resolves_decision_policy_relative_to_workspace(self):
+        # A run outside a pull request (STUB_DIFF_PATH stands in for the diff),
+        # where the workspace is the trusted tree. On a pull request the policy
+        # comes from the base ref: tests/test_policy_files_from_base_ref.py.
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
             event_path = workspace / "event.json"
-            event_path.write_text(json.dumps({"pull_request": {"number": 7}}), encoding="utf-8")
+            event_path.write_text(json.dumps({"number": 7}), encoding="utf-8")
             policy_path = workspace / "custom-policy.yaml"
             policy_path.write_text(
                 "name: local\nhard_block_rules: []\ncondition_rules: []\nmax_conditions: 2\n",
@@ -408,6 +411,10 @@ class TestDecisionPolicyResolutionRegression(unittest.TestCase):
                     "INPUT_AI_REVIEW": "false",
                     "INPUT_AUTO_MERGE": "false",
                     "INPUT_DECISION_POLICY": "custom-policy.yaml",
+                    "STUB_DIFF_PATH": "unused.patch",
+                    # CI itself may run on a pull request: not this run.
+                    "GITHUB_BASE_REF": "",
+                    "GITHUB_EVENT_NAME": "",
                 },
                 clear=False,
             ):

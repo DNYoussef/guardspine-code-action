@@ -236,19 +236,28 @@ class RiskClassifier:
         scan). entrypoint reads it from the base ref.
 
         Returns [] for anything unusable -- this must never break a scan for a
-        repo that does not use the feature.
+        repo that does not use the feature -- and warns with the reason when
+        the file is there but cannot be used.
         """
+        def ignored(reason: str) -> list[str]:
+            print(f"::warning::.guardspine/config.yml {reason}; rubric_packs ignored")
+            return []
+
         try:
-            raw = yaml.safe_load(config_text) or {}
-        except Exception:
-            return []
+            raw = yaml.safe_load(config_text)
+        except Exception as exc:
+            return ignored(f"is not valid YAML ({' '.join(str(exc).split())})")
+        if raw is None:
+            return []  # empty file
         if not isinstance(raw, dict):
-            return []
+            return ignored(f"is not a YAML map (found {type(raw).__name__})")
         packs = raw.get("rubric_packs")
+        if packs is None:
+            return []
         if isinstance(packs, str):
             packs = [packs]
         if not isinstance(packs, list):
-            return []
+            return ignored(f"has rubric_packs as {type(packs).__name__}, not a list of pack names")
 
         # Aliases and their target stems are the same pack; collapse them so
         # ["hipaa", "hipaa-safeguards"] cannot load one pack's rules twice.
@@ -256,10 +265,16 @@ class RiskClassifier:
         names: list[str] = []
         for entry in packs:
             if not isinstance(entry, (str, int)):
+                print(f"::warning::.guardspine/config.yml rubric_packs entry {entry!r} "
+                      "is not a pack name; skipped")
                 continue
             name = str(entry).strip()
+            if not name:
+                print("::warning::.guardspine/config.yml rubric_packs has a blank "
+                      "entry; skipped")
+                continue
             canonical = cls.BUILTIN_ALIASES.get(name, name)
-            if not name or canonical in seen:
+            if canonical in seen:
                 continue
             seen.add(canonical)
             names.append(canonical)
@@ -654,7 +669,8 @@ class RiskClassifier:
                 if severity.strip().lower() not in valid:
                     raise ValueError(f"zone_severity[{zone}] in {path} has invalid level {severity}")
 
-        size_thresholds = policy.get("size_thresholds", {})
+        # Absent means the defaults; present must name all three.
+        size_thresholds = policy.get("size_thresholds")
         if size_thresholds is not None:
             if not isinstance(size_thresholds, dict):
                 raise ValueError(f"size_thresholds in {path} must be a map")

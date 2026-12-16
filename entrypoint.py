@@ -32,7 +32,7 @@ from src.sarif_exporter import SARIFExporter, is_policy_finding
 from src.pii_shield import PIIShieldClient, PIIShieldError
 from src.severity import normalize_severity
 
-from src.decision_engine import Finding as AuditFinding, DecisionEngine, render_decision_card
+from src.decision_engine import Finding as AuditFinding, DecisionEngine, PROFILE_NAMES, render_decision_card
 
 
 def get_env(name: str, default: str = "") -> str:
@@ -61,6 +61,34 @@ def resolve_path(raw: Optional[str], workspace: Path) -> Optional[Path]:
     if not candidate.is_absolute():
         candidate = workspace / candidate
     return candidate
+
+
+def refuse_linked_output(path: Path, workspace: Path) -> None:
+    """Stop the run if writing *path* would go through a link inside the
+    workspace.
+
+    The workspace holds the checked-out code, so an output file is written
+    there only through real directories. Each prefix of the path is checked
+    as it will be opened, ".." included, so a link is caught before a ".."
+    after it could step back out. A prefix is only normalised to decide
+    whether it lies inside the workspace; one outside is the workflow's
+    choice and is not checked.
+    """
+    part = Path(path.parts[0])
+    for name in path.parts[1:]:
+        part = part / name
+        try:
+            Path(os.path.normpath(part)).relative_to(workspace)
+        except ValueError:
+            continue
+        # is_junction exists from Python 3.12; junctions exist only on Windows.
+        if part.is_symlink() or getattr(part, "is_junction", lambda: False)():
+            print(
+                f"::error::{path} would be written through {part}, which is a link; "
+                "output files inside the workspace are not written through links. "
+                "This output file was not written."
+            )
+            sys.exit(1)
 
 
 def resolve_existing_file(
@@ -139,6 +167,9 @@ def _init_sanitization_summary(
     details = pii_result.to_metadata().get("details", {})
     return {
         "engine_name": "pii-shield",
+        # Checks the Action ran besides the engine, from each stage's
+        # result; a stage where the engine did not run reports none.
+        "local_checks": [],
         # Set by the WASM client from installed package metadata; "unknown"
         # only when that metadata is unreadable or the engine never ran
         # (passthrough modes). The old schema_version fallback was an
@@ -148,8 +179,8 @@ def _init_sanitization_summary(
         "engine_version": str(details.get("engine_version") or "unknown"),
         # Constant on purpose: the "provider_native" branch keyed on
         # mode == "remote", which no result can report since the HTTP
-        # client was deleted. Redaction is always the engine's
-        # deterministic HMAC tokenization now.
+        # client was deleted. The engine's tokens are deterministic HMACs;
+        # the checks in local_checks use fixed tokens.
         "method": "deterministic_hmac",
         "token_format": "[HIDDEN:<id>]",
         "salt_fingerprint": salt_fingerprint,
@@ -200,6 +231,10 @@ def _record_sanitization_stage(
         "provider": result.provider,
         "text_changed": bool(result.changed),
     }
+
+    for check in result.metadata.get("local_checks", []):
+        if check not in summary["local_checks"]:
+            summary["local_checks"].append(check)
 
     summary["redaction_count"] += int(max(result.redaction_count, 0))
     summary["redactions_by_type"] = _merge_redaction_counts(
@@ -343,36 +378,76 @@ class RubricUnavailableError(RuntimeError):
     tests/test_rubric_resolution_fails_closed.py.
     """
 
-def _base_ref_file(workspace: Path, path: str) -> tuple[Optional[str], Optional[str], list[str]]:
-    """Read a repository file from the PR base ref, not the checkout."""
+def _base_ref_file(
+    workspace: Path, path: str, allow_directory: bool = False,
+) -> tuple[Optional[str], Optional[str], list[str], bool]:
+    """Read a repository file from the PR base ref, not the checkout.
+
+    Returns (text, ref, failures, refused). A path the base ref does not have
+    is "not there": text is None and refused is False, so a caller may try
+    another name. An entry that is there but cannot be used (a link, a
+    directory, not UTF-8, or a git command that fails for any reason other
+    than an unknown ref) sets refused, and the last failure says why.
+    `allow_directory` makes a directory count as "not there".
+    """
     import subprocess
 
     base_ref = get_env("GITHUB_BASE_REF")
     if not base_ref:
-        return None, None, []
+        return None, None, [], False
+
+    # -c safe.directory: the action runs as root inside its container against
+    # a workspace owned by the runner user, so git refuses the repository as
+    # "dubious ownership" and every read fails. Verified live on v2.4.0:
+    # without this the base-ref lookup returned nothing and the scan fell back
+    # to the default pack, which is the failure this whole path exists to
+    # prevent. Read-only commands against a checkout the runner already made;
+    # nothing further is being trusted.
+    git = ["git", "-c", f"safe.directory={workspace}"]
+    # UTF-8 with surrogateescape: bytes that are not UTF-8 never raise inside
+    # subprocess (a crash on Linux, a silent empty read on Windows); they are
+    # caught below and named.
+    run = dict(cwd=str(workspace), capture_output=True, text=True, encoding="utf-8",
+               errors="surrogateescape", timeout=15)
 
     failures: list[str] = []
     for ref in (f"origin/{base_ref}", base_ref):
         try:
-            result = subprocess.run(
-                # -c safe.directory: the action runs as root inside its
-                # container against a workspace owned by the runner user, so
-                # git refuses the repository as "dubious ownership" and every
-                # read fails. Verified live on v2.4.0: without this the
-                # base-ref lookup returned nothing and the scan fell back to
-                # the default pack, which is the failure this whole path
-                # exists to prevent. Read-only command against a checkout the
-                # runner already made; nothing further is being trusted.
-                ["git", "-c", f"safe.directory={workspace}", "show", f"{ref}:{path}"],
-                cwd=str(workspace), capture_output=True, text=True, timeout=15,
-            )
+            entry = subprocess.run([*git, "ls-tree", "-z", ref, "--", path], **run)
         except (OSError, subprocess.SubprocessError) as exc:
-            failures.append(f"{ref}: {exc}")
+            failures.append(f"{ref}: {path}: {exc}")
+            return None, None, failures, True
+        if entry.returncode != 0:
+            failures.append(f"{ref}: {path}: {entry.stderr.strip() or f'exit {entry.returncode}'}")
+            if "Not a valid object name" in entry.stderr:
+                continue  # this ref is not there
+            return None, None, failures, True
+        modes = {e.split(" ", 1)[0] for e in entry.stdout.split("\0")
+                 if e.endswith(f"\t{path}")}
+        if not modes or (allow_directory and modes == {"040000"}):
+            failures.append(f"{ref}: {path} is not there")
             continue
-        if result.returncode == 0:
-            return result.stdout, ref, failures
-        failures.append(f"{ref}: {result.stderr.strip() or f'exit {result.returncode}'}")
-    return None, None, failures
+        # Only a regular file is read. `git show` on a link prints its target
+        # text, and on a directory a listing; neither is a policy.
+        if not modes & {"100644", "100755"}:
+            failures.append(f"{ref}: {path} is a link; name the file it points to"
+                            if "120000" in modes else f"{ref}: {path} is not a file")
+            return None, None, failures, True
+        try:
+            result = subprocess.run([*git, "show", f"{ref}:{path}"], **run)
+        except (OSError, subprocess.SubprocessError) as exc:
+            failures.append(f"{ref}: {path}: {exc}")
+            return None, None, failures, True
+        if result.returncode != 0:
+            failures.append(f"{ref}: {path}: {result.stderr.strip() or f'exit {result.returncode}'}")
+            return None, None, failures, True
+        try:
+            result.stdout.encode("utf-8")
+        except UnicodeEncodeError:
+            failures.append(f"{ref}: {path} is not UTF-8 text")
+            return None, None, failures, True
+        return result.stdout, ref, failures, False
+    return None, None, failures, False
 
 
 def _base_ref_config_packs(workspace: Path) -> list[str]:
@@ -387,7 +462,7 @@ def _base_ref_config_packs(workspace: Path) -> list[str]:
     (not a PR, or a shallow clone without it), returns [] -- the scan falls back
     to the workflow's `rubric:` input rather than trusting the PR's copy.
     """
-    config_text, ref, failures = _base_ref_file(workspace, ".guardspine/config.yml")
+    config_text, ref, failures, _refused = _base_ref_file(workspace, ".guardspine/config.yml")
     if config_text is not None:
         packs = RiskClassifier.parse_config_packs(config_text)
         if packs:
@@ -407,9 +482,14 @@ def _base_ref_config_packs(workspace: Path) -> list[str]:
 
 
 def _trusted_rubric_path(
-    workspace: Path, rubric: str, rubrics_dir: Optional[Path] = None,
+    workspace: Path, rubric: str, rubrics_dir: Optional[Path] = None, kind: str = "Rubric",
+    search_dirs: tuple[Path, ...] = (),
 ) -> Optional[Path]:
-    """Resolve a rubric from the base ref on PRs, otherwise from the workspace."""
+    """Resolve a rubric or policy file from the base ref on PRs, otherwise from
+    the workspace. `kind` names the file in the refusal. On PRs, `search_dirs`
+    are tried first, and every candidate is a path inside the repository,
+    worked out from the name alone and looked up on the base ref: files and
+    links in the checkout play no part."""
     if not get_env("GITHUB_BASE_REF"):
         bases = [workspace]
         if rubrics_dir:
@@ -418,7 +498,7 @@ def _trusted_rubric_path(
 
     workspace = workspace.resolve()
     candidate = Path(rubric)
-    roots = [workspace]
+    roots = [*search_dirs, workspace]
     if rubrics_dir:
         rubrics_dir = Path(rubrics_dir)
         roots.append(rubrics_dir if rubrics_dir.is_absolute() else workspace / rubrics_dir)
@@ -431,7 +511,7 @@ def _trusted_rubric_path(
         base = candidate if candidate.is_absolute() else root / candidate
         for ext in ("", ".yaml", ".yml"):
             path = base if (not ext or base.suffix) else base.with_suffix(ext)
-            path = path.resolve()
+            path = Path(os.path.normpath(path))
             if path in seen:
                 continue
             seen.add(path)
@@ -439,7 +519,16 @@ def _trusted_rubric_path(
                 repo_path = path.relative_to(workspace).as_posix()
             except ValueError:
                 continue  # external files cannot be a PR's governing policy
-            text, _ref, read_failures = _base_ref_file(workspace, repo_path)
+            # A directory at the bare name (a repository with rubrics/ naming
+            # a rubric "rubrics") is passed over so the .yaml and .yml forms
+            # are tried; anything else there but unusable stops the search.
+            text, _ref, read_failures, refused = _base_ref_file(
+                workspace, repo_path, allow_directory=not ext and not base.suffix)
+            if refused:
+                raise RubricUnavailableError(
+                    f"{kind} '{rubric}' cannot govern this scan: {read_failures[-1]}. "
+                    "No other file is used in its place."
+                )
             if text is None:
                 failures.extend(f"{repo_path} ({failure})" for failure in read_failures)
                 continue
@@ -456,17 +545,20 @@ def _trusted_rubric_path(
             return trusted_path
 
     raise RubricUnavailableError(
-        f"Rubric '{rubric}' is not available from the base ref, so it "
+        f"{kind} '{rubric}' is not available from the base ref, so it "
         "cannot govern this scan. Refusing the PR's copy is deliberate: a "
         "pull request must not supply the policy that reviews it. "
-        "Fix: merge the rubric to the default branch first, then it governs "
-        "every later PR -- governance changes by being merged, the same rule "
+        f"Fix: merge the {kind.lower()} file inside the repository into the "
+        "branch the pull request targets first, then it governs every later PR "
+        "into that branch -- governance changes by being merged, the same rule "
         "the rubric_packs list already follows. "
-        "This previously fell back to the default rubric and exited green, "
-        "so five generic rules governed the change while the config named "
-        "something else. "
         + " | ".join(failures)
     )
+
+
+# The repository directories RiskClassifier._builtin_dir_candidates searches,
+# in its order (tests/test_policy_files_from_base_ref.py keeps them in step).
+_REPO_RUBRIC_DIRS = ("rubrics/builtin", ".guardspine/rubrics/builtin", ".codeguard/rubrics/builtin")
 
 
 def _governing_rubric_path(
@@ -489,6 +581,12 @@ def _governing_rubric_path(
     shipped = RiskClassifier.shipped_rubrics()
     if rubric in shipped:
         return shipped[rubric]
+
+    if get_env("GITHUB_BASE_REF"):
+        # The repository's rubric directories, looked up on the base ref by
+        # name rather than discovered in the checkout.
+        repo_dirs = tuple(workspace / d for d in _REPO_RUBRIC_DIRS)
+        return _trusted_rubric_path(workspace, rubric, rubrics_dir, search_dirs=repo_dirs)
 
     discovered = RiskClassifier.discover_builtin_rubrics(workspace)
     path = discovered.get(rubric)
@@ -586,41 +684,56 @@ def main():
     # Policy and rubric locations
     workspace = Path(get_env("GITHUB_WORKSPACE", ".")).resolve()
     rubrics_dir = resolve_path(get_env("INPUT_RUBRICS_DIR", ".guardspine/rubrics"), workspace)
-    risk_policy_path = resolve_path(get_env("INPUT_RISK_POLICY"), workspace)
+    risk_policy_raw = get_env("INPUT_RISK_POLICY")
     bundle_dir = resolve_path(get_env("INPUT_BUNDLE_DIR", ".guardspine/bundles"), workspace) or (workspace / ".guardspine" / "bundles")
-    decision_policy = decision_policy_raw
-
-    if decision_policy_raw not in {"standard", "strict", "advisory"}:
-        resolved_policy = resolve_existing_file(
-            decision_policy_raw,
-            bases=[workspace],
-            extensions=("", ".yaml", ".yml"),
-        )
-        if not resolved_policy:
-            print(f"::error::Decision policy file not found: {decision_policy_raw}")
-            sys.exit(1)
-        decision_policy = str(resolved_policy)
-
-    if risk_policy_path and not risk_policy_path.exists():
-        print(f"::error::Risk policy file not found: {risk_policy_path}")
-        sys.exit(1)
 
     # Load event data
     with open(get_env("GITHUB_EVENT_PATH")) as f:
         event = json.load(f)
 
-    # GITHUB_BASE_REF is only set on pull_request events, and it is what keeps a
-    # PR from supplying its own rubric. A pull_request_review run must not lose
-    # that protection, so take the base ref from the event before any rubric is
-    # resolved, and stop if there isn't one. Never override the runner's value.
+    # GITHUB_BASE_REF is only set on pull_request and pull_request_target
+    # events, and it is what keeps a PR from supplying its own rubric or policy.
+    # Any other event that carries a pull request (pull_request_review,
+    # pull_request_review_comment) takes the base ref from the event before any
+    # rubric or policy is resolved. Never override the runner's value.
     is_review_event = get_env("GITHUB_EVENT_NAME") == "pull_request_review"
     event_pr = event.get("pull_request", {})
     event_base_ref = event_pr.get("base", {}).get("ref")
     if event_base_ref and not get_env("GITHUB_BASE_REF"):
         os.environ["GITHUB_BASE_REF"] = event_base_ref
     if is_review_event and not get_env("GITHUB_BASE_REF"):
-        print("::error::pull_request_review event has no base ref; refusing to trust the checkout's policy")
+        print("::error::pull_request_review event has no base ref; refusing to trust "
+              "the checkout's rubric and policy files")
         sys.exit(1)
+    # With no base ref, nothing in the repository can govern a pull request:
+    # only the shipped rubrics and profiles may.
+    if event_pr and not get_env("GITHUB_BASE_REF"):
+        named = [name for name, from_repo in (
+            (risk_policy_raw, True),
+            (decision_policy_raw, decision_policy_raw not in PROFILE_NAMES),
+            (rubric, rubric not in RiskClassifier.shipped_rubrics()),
+        ) if name and from_repo]
+        if named:
+            print("::error::The event carries a pull request but no base ref; refusing "
+                  f"to trust the checkout's rubric and policy files ({', '.join(named)})")
+            sys.exit(1)
+
+    # Policy files the workflow names are read like rubrics: from the base ref
+    # on pull requests (refused if not there), from the workspace otherwise.
+    risk_policy_path = None
+    if risk_policy_raw:
+        risk_policy_path = _trusted_rubric_path(workspace, risk_policy_raw, kind="Risk policy")
+        if not risk_policy_path:
+            print(f"::error::Risk policy file not found: {resolve_path(risk_policy_raw, workspace)}")
+            sys.exit(1)
+
+    decision_policy = decision_policy_raw
+    if decision_policy_raw not in PROFILE_NAMES:
+        resolved_policy = _trusted_rubric_path(workspace, decision_policy_raw, kind="Decision policy")
+        if not resolved_policy:
+            print(f"::error::Decision policy file not found: {decision_policy_raw}")
+            sys.exit(1)
+        decision_policy = str(resolved_policy)
 
     # On a pull request an unresolvable rubric raises RubricUnavailableError
     # (caught at the boundary below) instead of returning None, so there is no
@@ -947,7 +1060,8 @@ def main():
                 if pii_shield_fail_closed:
                     sys.exit(1)
                 _mark_failed_open(sanitization_summary, "sarif")
-        sarif_path = Path(get_env("GITHUB_WORKSPACE", ".")) / "guardspine-results.sarif"
+        sarif_path = workspace / "guardspine-results.sarif"
+        refuse_linked_output(sarif_path, workspace)
 
         with open(sarif_path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(sarif, f, indent=2, ensure_ascii=False)
@@ -1056,8 +1170,9 @@ def main():
         generator.seal_bundle(bundle, attestation_key=attestation_key, attestation_key_id=attestation_key_id)
 
         # Save bundle
-        bundle_dir.mkdir(parents=True, exist_ok=True)
         bundle_path = bundle_dir / f"bundle-pr{pr_number}-{github_sha[:7]}.json"
+        refuse_linked_output(bundle_path, workspace)
+        bundle_dir.mkdir(parents=True, exist_ok=True)
 
         with open(bundle_path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(bundle, f, indent=2, sort_keys=True, ensure_ascii=False, default=str)
@@ -1322,7 +1437,7 @@ _RESTORED_FIELDS = {
     "context": ("repository",),
     "event": ("event_type", "timestamp"),
     "sanitization": (
-        "engine_name", "engine_version", "method", "token_format", "salt_fingerprint",
+        "engine_name", "local_checks", "engine_version", "method", "token_format", "salt_fingerprint",
         "redaction_count", "redactions_by_type", "input_hash", "output_hash",
         "applied_to", "stages", "status",
     ),
@@ -1331,7 +1446,7 @@ _RESTORED_FIELDS = {
         "signal_count", "input_hash", "output_hash",
     ),
     "pii_shield.details": (
-        "engine", "engine_version", "transport", "input_format", "engine_error_type",
+        "engine", "engine_version", "transport", "local_checks", "input_format", "engine_error_type",
     ),
 }
 
