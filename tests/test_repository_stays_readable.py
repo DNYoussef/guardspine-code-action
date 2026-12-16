@@ -104,6 +104,21 @@ def _run():
     return ctx.value.code, bundle, seen.get("ai")
 
 
+def test_the_author_login_goes_to_the_engine_and_the_actions_actor_does_not():
+    """The Action's own actor name is one of its own strings; the PR
+    author's login is not, so the engine still sees it."""
+    real = PIIShieldClient._engine_redact
+    sent = []
+
+    def spy(self, line):
+        sent.append(line)
+        return real(self, line)
+    with patch.object(PIIShieldClient, "_engine_redact", spy):
+        _run()
+    assert LOGIN in sent
+    assert "guardspine-codeguard" not in sent
+
+
 def test_the_engine_hides_this_repository_name_on_its_own():
     """The control: without this the tests below would prove nothing."""
     hidden = _engine_hides({"context": {"repository": REPO}})
@@ -129,8 +144,8 @@ def test_only_context_repository_is_put_back():
     assert EMAIL not in text
     title = bundle["events"][0]["data"]["title"]
     assert REPO not in title and EMAIL not in title and "[HIDDEN:" in title
-    # The engine hides the Action's own actor name, guardspine-codeguard (it
-    # leaves a plain login such as stub-user alone). Actors are not put back.
+    # The Action's own actor name is one of its own strings and skips the
+    # engine; the PR author's login still goes to it. Actors are not put back.
     actors = [e["actor"] for e in bundle["events"]]
-    assert "guardspine-codeguard" not in actors and any("[HIDDEN:" in a for a in actors), actors
+    assert actors[1:] == ["guardspine-codeguard"] * (len(actors) - 1), actors
     assert ai_input is not None and REPO not in ai_input and EMAIL not in ai_input

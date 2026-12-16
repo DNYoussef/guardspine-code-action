@@ -466,6 +466,7 @@ class PIIShieldClient:
         self,
         document: Any,
         purpose: str = "json_document",
+        keep: frozenset[str] = frozenset(),
     ) -> tuple[Any, PIIShieldResult]:
         """
         Sanitize a JSON-like structure: every string value is redacted on its
@@ -479,7 +480,9 @@ class PIIShieldClient:
 
         Hash and signature fields are not sent to the engine: it redacts
         bare SHA-256 hex on sight, and a redacted chain hash is unverifiable
-        evidence.
+        evidence. Neither is a string value equal, as a whole, to one in
+        *keep*, wherever in the document it appears: the caller's public
+        strings, which the engine would otherwise hide for looking random.
 
         The input is first normalised the way json.dumps(default=str) would
         write it (tuples become lists, other objects their str()), which is
@@ -502,6 +505,8 @@ class PIIShieldClient:
             if isinstance(node, list):
                 return [walk(v) for v in node]
             if isinstance(node, str):
+                if node in keep:
+                    return node
                 out = self._redact_checked(node)
                 added += _new_tokens(node, out)
                 return out
