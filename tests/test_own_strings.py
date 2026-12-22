@@ -75,7 +75,9 @@ def client():
 
 def test_no_planted_secret_is_one_of_the_actions_own_strings():
     assert len(PLANTED) == 800
-    assert not set(PLANTED) & own_strings()
+    own = own_strings()
+    assert {"ZONE-CRYPTO", "guardspine-codeguard"} <= own and len(own) > 100
+    assert not set(PLANTED) & own
 
 
 def test_the_own_strings_change_nothing_for_planted_secrets(client):
@@ -90,6 +92,22 @@ def test_the_own_strings_change_nothing_for_planted_secrets(client):
     assert without["values"][3] != control
     leaked, _ = client.sanitize_json_document(doc, keep=keep | {control})
     assert leaked["values"][3] == control
+
+
+def test_the_sarif_urls_are_kept_only_as_exact_values(client):
+    """The constant SARIF addresses skip the engine by whole value. The same
+    address with a secret in its path or query, or a secret beside it, does
+    not."""
+    urls = [SARIFExporter.SCHEMA_URI, SARIFExporter.TOOL_URI, f"{SARIFExporter.TOOL_URI}#rules"]
+    assert set(urls) <= own_strings()
+    kept, _ = client.sanitize_json_document({"v": urls}, keep=own_strings())
+    assert kept["v"] == urls
+    for name in ("github token", "aws key id", "stripe key"):
+        secret = MAKERS[name]()
+        near = [form.format(u=u, s=secret) for u in urls
+                for form in ("{u}/{s}", "{u}?token={s}", "{u} {s}", "{s} {u}")]
+        out, _ = client.sanitize_json_document({"v": near}, keep=own_strings())
+        assert not [v for v in out["v"] if secret in v], name
 
 
 def test_the_engine_would_hide_some_of_the_own_strings(client):
@@ -160,7 +178,16 @@ def test_a_kind_passed_through_a_variable_is_not_read_as_known():
     assert any("_Candidate(k," in u for u in unknown), unknown
 
 
-def test_a_repository_rubric_is_not_one_of_the_actions_own_strings():
+def test_a_repository_rubric_is_not_one_of_the_actions_own_strings(tmp_path, monkeypatch):
+    before = own_strings()
+    rule = json.dumps({"rules": [{"id": "org-only-rule", "pattern": "x", "message": "org-only-rule"}]})
+    for folder in ("rubrics", "rubrics/builtin", ".guardspine/rubrics/builtin"):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "org.yaml").write_text(rule, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("INPUT_RUBRIC", "rubrics/org.yaml")
+    assert own_strings() == before and "ZONE-CRYPTO" in before
     assert "RUBRIC-org-only-rule" not in own_strings()
     assert "org-only-rule" not in own_strings()
 
@@ -256,6 +283,9 @@ def test_a_run_keeps_its_own_strings_and_no_planted_secret_skips_the_engine(tmp_
     actors = {e["actor"] for e in bundle["events"]}
     assert "guardspine-codeguard" in actors, actors
     assert run["tool"]["driver"]["name"] == SARIFExporter.TOOL_NAME
+    assert sarif["$schema"] == SARIFExporter.SCHEMA_URI
+    assert run["tool"]["driver"]["informationUri"] == SARIFExporter.TOOL_URI
+    assert run["versionControlProvenance"][0]["repositoryUri"] == "https://github.com/o/r"
     # The repository rubric's finding still went to the engine.
     rubric = [f for f in findings if f not in own]
     assert rubric and all("[HIDDEN" in f["rule_id"] for f in rubric), rubric

@@ -139,7 +139,7 @@ def own_strings() -> frozenset[str]:
                       "control_name": r["control_name"], "control_category": r["control_category"]}
                      for r in rules]
     exporter = sarif_exporter.SARIFExporter()
-    words = {"guardspine-codeguard", exporter.TOOL_NAME}
+    words = {"guardspine-codeguard", exporter.TOOL_NAME, exporter.SCHEMA_URI, exporter.TOOL_URI}
     for finding in findings:
         words.update(_strings_in(finding))
         words.update(_strings_in(exporter._create_rule(finding)))
@@ -1099,10 +1099,12 @@ def main():
                 # message, so they still go to the engine.
                 end_times = {i.get("endTimeUtc") for run in sarif.get("runs", [])
                              for i in run.get("invocations", [])} - {None}
+                # As exporter.export builds it, from the runner's own setting.
+                repository_uri = f"https://github.com/{github_repository}"
                 sarif, sarif_result = pii_client.sanitize_json_document(
                     sarif,
                     purpose="sarif",
-                    keep=own_strings() | end_times,
+                    keep=own_strings() | end_times | {repository_uri},
                 )
                 sanitization_summary = _record_sanitization_stage(
                     sanitization_summary,
