@@ -429,7 +429,7 @@ def _make_pii_client(raw_diff):
         input_hash="sha256:in2", output_hash="sha256:out2",
         signals=[], metadata={},
     )
-    def _sanitize_json_side_effect(document, purpose="json_document"):
+    def _sanitize_json_side_effect(document, purpose="json_document", keep=frozenset()):
         import copy as _copy
         sanitized = _copy.deepcopy(document) if isinstance(document, (dict, list)) else document
         result = PIIShieldResult(

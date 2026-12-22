@@ -30,6 +30,7 @@ from src.bundle_generator import BundleGenerator, build_governance_record
 from src.pr_commenter import PRCommenter
 from src.sarif_exporter import SARIFExporter, is_policy_finding
 from src.pii_shield import PIIShieldClient, PIIShieldError
+from src import analyzer, risk_classifier, sarif_exporter, secret_detector
 from src.severity import normalize_severity
 
 from src.decision_engine import Finding as AuditFinding, DecisionEngine, PROFILE_NAMES, render_decision_card
@@ -89,6 +90,60 @@ def refuse_linked_output(path: Path, workspace: Path) -> None:
                 "This output file was not written."
             )
             sys.exit(1)
+
+
+# Secret kinds the detector reports besides its structural patterns.
+_OTHER_SECRET_KINDS = ("aws_secret_key", "aws_access_key_id", "aws_credential_pair", "jwt",
+                       "hardcoded_credential", "high_entropy")
+
+
+def _strings_in(node: Any):
+    if isinstance(node, dict):
+        for value in node.values():
+            yield from _strings_in(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _strings_in(value)
+    elif isinstance(node, str):
+        yield node
+
+
+def own_strings() -> frozenset[str]:
+    """Strings this Action and its shipped rubrics define, which reach the
+    bundle and SARIF as whole values: zone and secret-kind findings, the
+    rules of every rubric shipped in the image, the SARIF rule entries made
+    from them, and the Action's own names. The engine hides many of them
+    (zone names, rule ids, "GuardSpine") because they look random to it.
+    They are public, so a value equal to one of them reveals nothing. This
+    is a public-vocabulary exception by whole value, wherever the value
+    appears: a path, login or repository rubric value equal to a member
+    skips the engine too. It reuses public strings and adds none; a
+    repository's own rubric is not in this set and still goes to the engine.
+    Read from the modules, not the names main() runs with.
+    """
+    zones = [*analyzer.DiffAnalyzer.SENSITIVE_PATTERNS, "entropy_secret"]
+    kinds = [kind for kind, *_ in secret_detector._STRUCTURAL_BLOCK] + list(_OTHER_SECRET_KINDS)
+    findings = [{"id": f"ZONE-{z.upper()}", "rule_id": f"sensitive-{z}", "zone": z,
+                 "message": f"Sensitive {z} code modified"} for z in zones]
+    findings += [{"id": f"SECRET-{k.upper()}", "rule_id": f"secret-{k}", "zone": "entropy_secret",
+                  "message": f"Hardcoded secret detected ({k})"} for k in kinds]
+    findings += [{"id": f"AI-{kind}-{i}", "rule_id": "ai-consensus"}
+                 for kind in ("CONCERN", "MINORITY", "COMMENT") for i in range(3)]
+    findings.append({"id": "AI-COVERAGE", "rule_id": "ai-availability"})
+    for path in sorted(set(risk_classifier.RiskClassifier.shipped_rubrics().values())):
+        try:
+            rules, _ = risk_classifier.RiskClassifier._parse_rubric_file(path)
+        except (OSError, ValueError):
+            continue  # its strings go to the engine like anyone else's
+        findings += [{"id": f"RUBRIC-{r['id']}", "rule_id": r["id"], "message": r["message"],
+                      "control_name": r["control_name"], "control_category": r["control_category"]}
+                     for r in rules]
+    exporter = sarif_exporter.SARIFExporter()
+    words = {"guardspine-codeguard", exporter.TOOL_NAME, exporter.SCHEMA_URI, exporter.TOOL_URI}
+    for finding in findings:
+        words.update(_strings_in(finding))
+        words.update(_strings_in(exporter._create_rule(finding)))
+    return frozenset(words)
 
 
 def resolve_existing_file(
@@ -241,7 +296,7 @@ def _record_sanitization_stage(
         summary.get("redactions_by_type", {}),
         result.redactions_by_type,
     )
-    if result.provider == "passthrough":
+    if result.provider == "passthrough" or "engine_error_type" in result.metadata:
         _mark_failed_open(summary, stage)
     elif summary["status"] == "failed_open":
         pass
@@ -803,7 +858,8 @@ def main():
                     f"::notice::PII-Shield redacted {pii_shield_result.redaction_count} "
                     f"match(es) for AI review input"
                 )
-            elif pii_shield_result.provider != "passthrough":
+            elif (pii_shield_result.provider != "passthrough"
+                  and "engine_error_type" not in pii_shield_result.metadata):
                 print("::notice::PII-Shield enabled; no redactable content detected")
         except PIIShieldError as exc:
             print(f"::error::PII-Shield failed in fail-closed mode: {exc}")
@@ -1038,9 +1094,17 @@ def main():
         sarif = exporter.export(findings, github_repository, github_sha)
         if pii_shield_enabled and pii_shield_sanitize_sarif:
             try:
+                # The end time comes from the clock, and a hidden one is not a
+                # valid timestamp. Fingerprints are hashed from the path and
+                # message, so they still go to the engine.
+                end_times = {i.get("endTimeUtc") for run in sarif.get("runs", [])
+                             for i in run.get("invocations", [])} - {None}
+                # As exporter.export builds it, from the runner's own setting.
+                repository_uri = f"https://github.com/{github_repository}"
                 sarif, sarif_result = pii_client.sanitize_json_document(
                     sarif,
                     purpose="sarif",
+                    keep=own_strings() | end_times | {repository_uri},
                 )
                 sanitization_summary = _record_sanitization_stage(
                     sanitization_summary,
@@ -1133,6 +1197,7 @@ def main():
                 bundle, bundle_result = pii_client.sanitize_json_document(
                     bundle,
                     purpose="evidence_bundle",
+                    keep=own_strings(),
                 )
                 _restore_approval_records(bundle, unsanitized_bundle)
                 _restore_redaction_records(bundle, unsanitized_bundle)
