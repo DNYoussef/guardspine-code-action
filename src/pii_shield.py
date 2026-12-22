@@ -180,6 +180,70 @@ _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _DROP_MARK = "[PII_SHIELD_DROP"
 _DROP_SENTINEL = "[PII_SHIELD_DROP: FATAL_ERROR]"
 _TOKEN_MARK = "[HIDDEN"
+# The exact tokens the engine and the SSN check write, and the drop sentinel.
+# They are kept whole: never cut into pieces or sent on their own. Any other
+# bracketed text is ordinary text.
+_TOKEN = re.compile(r"\[HIDDEN:(?:[0-9a-f]{6}|ssn)\]|" + re.escape(_DROP_SENTINEL))
+# The pieces of a line that are also sent to the engine on their own: runs
+# without whitespace, ":", "=" or quotes, leading "/" and "." taken off.
+_PIECE = re.compile(r"[^\s:=\"']+")
+
+# File paths and setting names are pieces too, and a reader needs them. A
+# piece made only of plain words (_plain_words) is not sent on its own; the
+# engine still judges it in the whole line. The limits are set so that
+# generated values (keys, tokens, card numbers, email addresses) do not pass.
+_NOT_NAME = re.compile(r"[^A-Za-z0-9_\-./`()\[\]{},;*<>|!?#$&\\~]")
+# Openings of well-known credential formats: never a name.
+_KEY_OPENING = re.compile(
+    r"gh[pousr]_|github_pat_|glpat-|xox[a-z]-|hooks\.slack|AIza|A[KS]IA|eyJ|[sr]k_(?:live|test)_"
+    r"|(?<![A-Za-z0-9])sk-|npm_[A-Za-z0-9]{30}|pypi-AgE")
+_RUN = re.compile(r"[A-Za-z0-9]+")
+_WORDS_THEN_NUMBER = re.compile(r"([A-Za-z]*)[0-9]{0,5}")
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+_VOWEL = re.compile(r"(?i)[aeiouy]")
+# Letter runs English words and code names hardly ever hold.
+_UNLIKELY = re.compile(
+    r"(?i)[^aeiouy]{5}|q[^ul]|[jvz][bcdfghjklmnpqrstvwx]|x[bdghjklmnqrsvwxz]"
+    r"|[cfghjklmpqrstvwxz]j|[bcdfghjklmpqrstvwxz]x|[bcdfghjklmpqrsvwx]z"
+    r"|[bdfghjklmpqrtvwxz]q")
+
+
+_MAX_REMEMBERED = 100_000  # piece answers kept per client
+
+
+def _plain_words(piece: str) -> bool:
+    """True when *piece* is a path or name made of plain words, such as
+    src/pii_shield.py or fail_closed: words of up to 16 letters, each with
+    at most a short number after it, and at most one short mixed part (e2e).
+    A name of three or more joined words (RiskPolicyLoader) has no number,
+    and each of its words reads as a word. A leading "+" (an added line) is
+    ignored."""
+    if (_NOT_NAME.search(piece.lstrip("+")) or _KEY_OPENING.search(piece)
+            or sum(c.isdigit() for c in piece) > 9):
+        return False
+    mixed, named = 0, False
+    for run in _RUN.findall(piece):
+        shape = _WORDS_THEN_NUMBER.fullmatch(run)
+        if not shape:
+            mixed += 1
+            if len(run) > 4 or mixed > 1:
+                return False
+            continue
+        words = _WORD.findall(shape.group(1))
+        joined = len(words) > 2
+        if len(run) > 12 and run[-3:].isdigit():
+            return False
+        if sum(len(w) < 3 for w in words) > 1 or (joined and run[-1].isdigit()):
+            return False
+        for w in words:
+            if len(w) > 16:
+                return False
+            if (joined or len(w) > 3) and _UNLIKELY.search(w):
+                return False
+            if (joined or len(w) > 4) and not _VOWEL.search(w):
+                return False
+            named = named or len(w) > 2
+    return named
 
 # US Social Security numbers, which pii-shield-wasi 2.1.1 almost never
 # hides on a diff line. This module hides them itself, in every line before
@@ -315,6 +379,9 @@ class PIIShieldClient:
         self.salt_fingerprint = salt_fingerprint
         self._shield = None  # one engine per client, built on first use
         self._ssn_ran = False  # the SSN check saw text in this call
+        self._piece_error: Exception | None = None  # first failed piece in this call
+        # The engine's answer for each piece sent alone, for this client.
+        self._piece_answers: dict[str, str] = {}
         # PII-Shield v1.2.0+: JSON array of {"pattern": ..., "name": ...} objects
         # that bypass entropy detection entirely (replaces entropy threshold tuning).
         # Default: whitelist SHA-256 hex strings in _hash fields so that
@@ -512,7 +579,7 @@ class PIIShieldClient:
                 return out
             return node
 
-        self._ssn_ran = False
+        self._ssn_ran, self._piece_error = False, None
         try:
             sanitized = walk(work)
         except Exception as exc:
@@ -589,22 +656,63 @@ class PIIShieldClient:
             ))
         return self._shield.redact(line)
 
-    def _redact_line(self, line: str) -> str:
-        """One line through the SSN check (_hide_ssn), then the engine,
-        refused if the engine's answer came back as the drop sentinel.
-        Checked here, per line, against the text the engine was given,
-        because only here can a dropped line be told from one that held the
-        sentinel text to begin with. A line break in the answer is caught
-        by _redact_checked."""
-        if not line.strip():
-            return line
-        sent = _hide_ssn(line)
+    def _engine_checked(self, sent: str) -> str:
+        """The engine's answer for *sent*, refused if it came back as the
+        drop sentinel. Checked here, against the text the engine was given,
+        because only here can a dropped text be told from one that held the
+        sentinel text to begin with."""
         out = self._engine_redact(sent)
         if not isinstance(out, str):
             raise RuntimeError("the engine returned no text")
+        if _LINE_BREAK.search(out) and not _LINE_BREAK.search(sent):
+            raise RuntimeError("the line breaks changed")
         if ((out == _DROP_SENTINEL and sent != _DROP_SENTINEL)
                 or out.count(_DROP_MARK) > sent.count(_DROP_MARK)):
             raise RuntimeError("the engine dropped a line (PII_SHIELD_DROP)")
+        return out
+
+    def _hide_pieces(self, line: str) -> str:
+        """Each piece of *line* (see _PIECE) sent to the engine on its own,
+        and replaced by the engine's answer when that differs. Paths and
+        names made of plain words (_plain_words) are left to the whole-line
+        pass, which has already run on *line*. Tokens in the line are kept
+        whole."""
+        out, pos, start = [], 0, 0
+        bounds = [(t.start(), t.end()) for t in _TOKEN.finditer(line)] + [(len(line), len(line))]
+        for token_start, token_end in bounds:
+            for m in _PIECE.finditer(line, start, token_start):
+                piece = m.group().lstrip("/.")
+                if not piece or piece == line or _plain_words(piece):
+                    continue
+                answer = None
+                if piece not in self._piece_answers:
+                    try:
+                        answer = self._engine_checked(piece)
+                    except Exception as exc:
+                        if self.mode == "remote" or self.fail_closed:
+                            raise
+                        # Fail-open: what the whole-line pass hid stays hidden,
+                        # and _engine_metadata reports the failure.
+                        self._piece_error = self._piece_error or exc
+                        continue
+                    if len(self._piece_answers) < _MAX_REMEMBERED:
+                        self._piece_answers[piece] = answer
+                hidden = self._piece_answers.get(piece, answer)
+                if hidden != piece:
+                    out.append(line[pos:m.end() - len(piece)])
+                    out.append(hidden)
+                    pos = m.end()
+            start = token_end
+        out.append(line[pos:])
+        return "".join(out)
+
+    def _redact_line(self, line: str) -> str:
+        """One line through the SSN check (_hide_ssn), then the whole line
+        through the engine, then what is left of it piece by piece
+        (_hide_pieces). A line break in an answer is refused."""
+        if not line.strip():
+            return line
+        out = self._hide_pieces(self._engine_checked(_hide_ssn(line)))
         self._ssn_ran = True
         return out
 
@@ -702,6 +810,13 @@ class PIIShieldClient:
             # Checks this module ran besides the engine, on this call: none
             # when no text reached them (empty, blank or structure only).
             "local_checks": ["us_ssn"] if self._ssn_ran else [],
+            # Fail-open only: the engine failed on part of a line. The
+            # caller records the stage as failed_open.
+            **({
+                "warning": "PII-Shield engine failed on part of the text; that part was not checked on its own",
+                "engine_error": str(self._piece_error),
+                "engine_error_type": type(self._piece_error).__name__,
+            } if self._piece_error else {}),
         }
 
     def _sanitize_via_wasm(
@@ -720,7 +835,7 @@ class PIIShieldClient:
         means upstream fixes arrive by version bump instead of by copying a
         binary.
         """
-        self._ssn_ran = False
+        self._ssn_ran, self._piece_error = False, None
         try:
             if input_format == "diff":
                 sanitized = self._redact_diff(text)

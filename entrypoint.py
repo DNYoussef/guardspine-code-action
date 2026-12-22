@@ -296,7 +296,7 @@ def _record_sanitization_stage(
         summary.get("redactions_by_type", {}),
         result.redactions_by_type,
     )
-    if result.provider == "passthrough":
+    if result.provider == "passthrough" or "engine_error_type" in result.metadata:
         _mark_failed_open(summary, stage)
     elif summary["status"] == "failed_open":
         pass
@@ -858,7 +858,8 @@ def main():
                     f"::notice::PII-Shield redacted {pii_shield_result.redaction_count} "
                     f"match(es) for AI review input"
                 )
-            elif pii_shield_result.provider != "passthrough":
+            elif (pii_shield_result.provider != "passthrough"
+                  and "engine_error_type" not in pii_shield_result.metadata):
                 print("::notice::PII-Shield enabled; no redactable content detected")
         except PIIShieldError as exc:
             print(f"::error::PII-Shield failed in fail-closed mode: {exc}")

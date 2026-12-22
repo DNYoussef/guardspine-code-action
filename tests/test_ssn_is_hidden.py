@@ -288,7 +288,7 @@ def test_an_engine_failure_after_the_check_returns_the_original_unchanged(kind):
 
     def engine(self, line):
         sent.append(line)
-        if len(sent) == 2:
+        if line == f"b {SSN_TOKEN}":  # the second line
             raise RuntimeError("engine down")
         return line
     client = PIIShieldClient(enabled=True, fail_closed=False)
@@ -301,6 +301,7 @@ def test_an_engine_failure_after_the_check_returns_the_original_unchanged(kind):
             result = (client.sanitize_text if kind == "text" else client.sanitize_diff)(text)
             assert result.sanitized_text == text
     assert sent[0] == f"a {SSN_TOKEN}"  # the check ran, on the engine's input
+    assert sent[-1] == f"b {SSN_TOKEN}" and not any(value in s for s in sent)
     assert result.provider == "passthrough" and not result.changed
     assert "local_checks" not in result.metadata
 
